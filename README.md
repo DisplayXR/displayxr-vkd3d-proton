@@ -1,3 +1,6 @@
+> **This is a fork, used by DisplayXR Play.** It is vkd3d-proton plus a stereo mode that is off by default.
+> See [docs/stereo/README.md](docs/stereo/README.md). Please report faults seen with it here, not upstream.
+
 # vkd3d-proton
 
 vkd3d-proton is a fork of VKD3D, which aims to implement the full Direct3D 12 API on top of Vulkan.

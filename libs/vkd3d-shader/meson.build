@@ -2,6 +2,7 @@ vkd3d_shader_src = [
   'checksum.c',
   'dxil.c',
   'dxbc.c',
+  'dxbc_instance_fix.c',
   'vkd3d_shader_main.c',
   '3rdparty/md5/md5.c',
 ]

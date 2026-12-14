@@ -82,6 +82,7 @@ vkd3d_src = [
   'meta_commands.c',
   'resource.c',
   'state.c',
+  'stereo_heap.c',
   'utils.c',
   'debug_ring.c',
   'va_map.c',
@@ -93,7 +94,11 @@ vkd3d_src = [
   'swapchain.c',
   'queue_timeline.c',
   'address_binding_tracker.c',
-  'workgraphs.c'
+  'workgraphs.c',
+  'stereo.c',
+  'stereo_viewcb.c',
+  'stereo_autoconv.c',
+  'stereo_comfort.c'
 ]
 
 if enable_renderdoc
@@ -120,11 +125,17 @@ if enable_profiling
   vkd3d_src += ['timestamp_profiler.c']
 endif
 
+# The auto-convergence estimator and the comfort zone are vendored unchanged from the DisplayXR
+# runtime, whose C style declares variables where they are first used.
+vkd3d_stereo_estimator_lib = static_library('vkd3d-stereo-autoconv-estimator',
+  [ 'stereo_autoconv_estimator.c', 'stereo_comfort_zone.c' ],
+  c_args              : vkd3d_compiler.get_supported_arguments([ '-Wno-declaration-after-statement' ]))
+
 vkd3d_lib = static_library('vkd3d-proton', vkd3d_src, glsl_generator.process(vkd3d_shaders), vkd3d_build, vkd3d_version,
   dependencies        : [ vkd3d_common_dep, vkd3d_shader_dep ] + vkd3d_extra_libs,
   include_directories : vkd3d_private_includes)
 
 vkd3d_dep = declare_dependency(
-  link_with           : [ vkd3d_lib, vkd3d_common_lib ],
+  link_with           : [ vkd3d_lib, vkd3d_stereo_estimator_lib, vkd3d_common_lib ],
   dependencies        : [ vkd3d_extra_libs, vkd3d_common_dep ],
   include_directories : vkd3d_public_includes)

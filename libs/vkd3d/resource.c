@@ -27,6 +27,7 @@
 #include "vkd3d_rw_spinlock.h"
 #include "vkd3d_descriptor_debug.h"
 #include "hashmap.h"
+#include "stereo_heap.h"
 
 #define VKD3D_NULL_SRV_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
 #define VKD3D_NULL_UAV_FORMAT DXGI_FORMAT_R32_UINT
@@ -1222,6 +1223,34 @@ static HRESULT vkd3d_create_image(struct d3d12_device *device,
     }
 
     resource->format_compatibility_list = create_info.format_compat_list;
+
+    return hresult_from_vk_result(vr);
+}
+
+HRESULT vkd3d_create_stereo_twin_image(struct d3d12_device *device, struct d3d12_resource *resource,
+        UINT num_castable_formats, const DXGI_FORMAT *castable_formats, VkImage *vk_image)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_image_create_info create_info;
+    VkResult vr;
+    HRESULT hr;
+
+    /* Same create info as the eye-0 image. The resource-side flags this
+     * re-derives (COPY_QUEUE_COMPATIBLE, ZERO_INITIALIZED, GENERAL_LAYOUT,
+     * common_layout) are idempotent. */
+    if (FAILED(hr = vkd3d_get_image_create_info(device, &resource->heap_properties,
+            &resource->desc, resource, num_castable_formats, castable_formats, &create_info)))
+        return hr;
+
+    /* The twin lives in its own allocation: it never aliases, and its memory
+     * did not go through the app heap's zero-init path. */
+    create_info.image_info.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+    create_info.image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    vkd3d_address_binding_tracker_mark_user_thread();
+
+    if ((vr = VK_CALL(vkCreateImage(device->vk_device, &create_info.image_info, NULL, vk_image))) < 0)
+        WARN("Failed to create stereo twin image, vr %d.\n", vr);
 
     return hresult_from_vk_result(vr);
 }
@@ -4044,6 +4073,9 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
             vkd3d_va_map_remove(&device->memory_allocator.va_map, &resource->res);
     }
 
+    /* Stereo (T1): the twin image + its private memory go with the resource. */
+    vkd3d_stereo_destroy_twin(device, resource);
+
     if (d3d12_resource_is_texture(resource))
         VK_CALL(vkDestroyImage(device->vk_device, resource->res.vk_image, NULL));
     else if (resource->flags & VKD3D_RESOURCE_RESERVED)
@@ -4285,6 +4317,11 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
         if ((desc->Flags & unsupported_flags) == unsupported_flags)
             FIXME_ONCE("ReadFromSubresource may be buggy on host-visible images with ALLOW_SIMULTANEOUS_ACCESS | ALLOW_UNORDERED_ACCESS.\n");
     }
+
+    /* Stereo (T1): screen-shaped RT/DS/UAV textures get an eye-1 twin. The twin
+     * itself is created once the eye-0 image is bound (committed / placed paths). */
+    if (vkd3d_stereo_should_tag_resource(device, object))
+        object->flags |= VKD3D_RESOURCE_STEREO;
 
     if ((flags & VKD3D_RESOURCE_COMMITTED) &&
         device->device_info.memory_priority_features.memoryPriority &&
@@ -4561,6 +4598,15 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
                     (heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) ?
                     "Committed Texture (not-zeroed)" : "Committed Texture (zeroed)");
         }
+
+        /* Stereo (T1): eye-1 twin in its own allocation. Failure keeps the resource mono. */
+        if ((object->flags & VKD3D_RESOURCE_STEREO) &&
+                FAILED(vkd3d_stereo_create_twin(device, object, num_castable_formats, castable_formats)))
+        {
+            WARN("Failed to create stereo twin for committed texture (cookie %u), keeping it mono.\n",
+                    object->res.cookie.index);
+            object->flags &= ~VKD3D_RESOURCE_STEREO;
+        }
     }
     else
     {
@@ -4807,6 +4853,17 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
 
         if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
             d3d12_resource_tag_debug_name(object, device, "Placed Texture");
+
+        /* Stereo (T1): the twin never goes in the app heap; it gets its own
+         * allocation like the LINEAR_STAGING_COPY image above. Failure keeps
+         * the resource mono. */
+        if ((object->flags & VKD3D_RESOURCE_STEREO) &&
+                FAILED(vkd3d_stereo_create_twin(device, object, num_castable_formats, castable_formats)))
+        {
+            WARN("Failed to create stereo twin for placed texture (cookie %u), keeping it mono.\n",
+                    object->res.cookie.index);
+            object->flags &= ~VKD3D_RESOURCE_STEREO;
+        }
     }
     else
     {
@@ -4974,6 +5031,7 @@ static struct vkd3d_view *vkd3d_view_create(enum vkd3d_view_type type)
         view->refcount = 1;
         view->type = type;
         view->cookie = vkd3d_allocate_cookie();
+        view->stereo_twin = NULL;
     }
     return view;
 }
@@ -5050,6 +5108,16 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
                     dst.heap->sets[binding.set].mapped_set,
                     src.heap->sets[binding.set].mapped_set,
                     dst.offset, src.offset);
+
+            /* Stereo: mirror into the destination's shadow half from the source's shadow half
+             * (or from its eye 0 when the source heap has none). */
+            if (dst.heap->stereo_half)
+            {
+                src.heap->sets[binding.set].copy_template_single(
+                        (uint8_t *)dst.heap->sets[binding.set].mapped_set + dst.heap->stereo_half,
+                        (const uint8_t *)src.heap->sets[binding.set].mapped_set + src.heap->stereo_half,
+                        dst.offset, src.offset);
+            }
         }
         else
         {
@@ -5079,6 +5147,15 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
                         dst.heap->sets[set_info->set_index].mapped_set,
                         src.heap->sets[set_info->set_index].mapped_set,
                         dst.offset, src.offset);
+
+                /* Stereo: see the single-descriptor path above. */
+                if (dst.heap->stereo_half)
+                {
+                    set_info->host_copy_template_single(
+                            (uint8_t *)dst.heap->sets[set_info->set_index].mapped_set + dst.heap->stereo_half,
+                            (const uint8_t *)src.heap->sets[set_info->set_index].mapped_set + src.heap->stereo_half,
+                            dst.offset, src.offset);
+                }
             }
             else
             {
@@ -5117,6 +5194,9 @@ void d3d12_desc_copy_single(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descript
 
     *dst.types = *src.types;
     *dst.view = *src.view;
+
+    /* Stereo: the destination slot takes the source's stereo-UAV mark. */
+    vkd3d_stereo_heap_copy_uav_marks_split(device, dst.heap, dst.offset, src.heap, src.offset, 1);
 }
 
 void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
@@ -5153,6 +5233,16 @@ void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descripto
                     dst.heap->sets[set_info->set_index].mapped_set,
                     src.heap->sets[set_info->set_index].mapped_set,
                     dst.offset, src.offset, count);
+
+            /* Stereo: mirror the range into the destination's shadow half from the source's
+             * shadow half (or from its eye 0 when the source heap has none). */
+            if (dst.heap->stereo_half)
+            {
+                set_info->host_copy_template(
+                        (uint8_t *)dst.heap->sets[set_info->set_index].mapped_set + dst.heap->stereo_half,
+                        (const uint8_t *)src.heap->sets[set_info->set_index].mapped_set + src.heap->stereo_half,
+                        dst.offset, src.offset, count);
+            }
         }
         else
         {
@@ -5187,6 +5277,9 @@ void d3d12_desc_copy_range(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descripto
 
     if (copy_count)
         VK_CALL(vkUpdateDescriptorSets(device->vk_device, 0, NULL, copy_count, vk_copies));
+
+    /* Stereo: the destination slots take the sources' stereo-UAV marks (sampler heaps carry none). */
+    vkd3d_stereo_heap_copy_uav_marks_split(device, dst.heap, dst.offset, src.heap, src.offset, count);
 }
 
 void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t src_va,
@@ -5217,6 +5310,11 @@ void d3d12_desc_copy(vkd3d_cpu_descriptor_va_t dst_va, vkd3d_cpu_descriptor_va_t
         {
             d3d12_desc_copy_embedded_resource(dst_va, src_va,
                     device->bindless_state.cbv_srv_uav_size * count);
+            /* Stereo: shadow half follows (source shadow -> destination shadow), and so do
+             * the stereo-UAV marks. */
+            vkd3d_stereo_heap_mirror_copy_embedded(device, dst_va, src_va,
+                    device->bindless_state.cbv_srv_uav_size * count);
+            vkd3d_stereo_heap_copy_uav_marks(device, dst_va, src_va, count);
         }
         else
         {
@@ -5898,6 +5996,9 @@ static void d3d12_descriptor_heap_write_null_descriptor_template_embedded_partia
         vkd3d_memcpy_aligned_non_temporal(desc.payload, src, size);
     else
         vkd3d_memcpy_aligned_cached(desc.payload, src, size);
+
+    /* Stereo: null payloads are eye-agnostic, mirror the bytes into the shadow half. */
+    vkd3d_stereo_heap_mirror_payload(device, desc.payload, size);
 }
 
 static void d3d12_descriptor_heap_write_null_descriptor_template_embedded(struct d3d12_device *device,
@@ -5925,6 +6026,9 @@ static void d3d12_descriptor_heap_write_null_descriptor_template_embedded(struct
         /* If metadata is not packed, need to clear that separately. */
         memset(desc.metadata, 0, sizeof(*desc.metadata));
     }
+
+    /* Stereo: null payloads are eye-agnostic, mirror the bytes into the shadow half. */
+    vkd3d_stereo_heap_mirror_payload(device, desc.payload, device->bindless_state.cbv_srv_uav_size);
 }
 
 static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descriptor_va_t desc_va,
@@ -6011,6 +6115,18 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
     if (va)
         va[offset] = 0;
 
+    /* Stereo: descriptor-buffer heaps carry a shadow half, mirror the null payloads there.
+     * Legacy descriptor sets never have stereo_half set. */
+    if (desc.heap->stereo_half && null_descriptor_template->has_descriptor_buffer)
+    {
+        for (i = 0; i < num_writes; i++)
+        {
+            dst = desc.heap->sets[i].mapped_set;
+            dst += offset * null_descriptor_template->writes.payloads[i].desc_size;
+            memcpy(dst + desc.heap->stereo_half, dst, null_descriptor_template->writes.payloads[i].desc_size);
+        }
+    }
+
     /* Notify descriptor QA that we have a universal null descriptor. */
     vkd3d_descriptor_debug_write_descriptor(desc.heap->descriptor_heap_info.host_ptr,
             desc.heap->cookie, offset,
@@ -6046,6 +6162,9 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    /* Stereo: a CBV is never a stereo UAV; clear the slot's mark. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, false);
+
     d = d3d12_desc_decode_embedded_resource_va(desc_va);
 
     memset(&desc_info, 0, sizeof(desc_info));
@@ -6065,6 +6184,9 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     desc_range.size = device->bindless_state.heap.ubo_size;
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+
+    /* Stereo: buffers have no twin, eye 1 gets an identical copy. */
+    vkd3d_stereo_heap_mirror_payload(device, d.payload, device->bindless_state.cbv_srv_uav_size);
 }
 
 void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
@@ -6086,6 +6208,9 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
         WARN("Size is not %u bytes aligned.\n", D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
         return;
     }
+
+    /* Stereo: a CBV is never a stereo UAV; clear the slot's mark. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, false);
 
     if (!desc->BufferLocation)
     {
@@ -6120,6 +6245,9 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
     VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
             device->device_info.descriptor_buffer_properties.robustUniformBufferDescriptorSize,
             d.payload + device->bindless_state.packed_raw_buffer_offset));
+
+    /* Stereo: buffers have no twin, eye 1 gets an identical copy. */
+    vkd3d_stereo_heap_mirror_payload(device, d.payload, device->bindless_state.cbv_srv_uav_size);
 }
 
 void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
@@ -6151,6 +6279,9 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
         WARN("Size is not %u bytes aligned.\n", D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
         return;
     }
+
+    /* Stereo: a CBV is never a stereo UAV; clear the slot's mark. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, false);
 
     vk_descriptor_type = vkd3d_bindless_state_get_cbv_descriptor_type(&device->bindless_state);
 
@@ -6265,6 +6396,9 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
                     VKD3D_DESCRIPTOR_QA_TYPE_UNIFORM_BUFFER_BIT :
                     VKD3D_DESCRIPTOR_QA_TYPE_STORAGE_BUFFER_BIT,
             d.view->qa_cookie);
+
+    /* Stereo: buffers have no twin, eye 1 gets an identical copy of every set written above. */
+    vkd3d_stereo_heap_mirror_split(device, &d);
 }
 
 static unsigned int vkd3d_view_flags_from_d3d12_buffer_srv_flags(D3D12_BUFFER_SRV_FLAGS flags)
@@ -7027,11 +7161,15 @@ static struct vkd3d_view *vkd3d_create_texture_uav_view(struct d3d12_device *dev
         struct d3d12_resource *resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
 {
     struct vkd3d_view_key key;
+    struct vkd3d_view *view;
     key.view_type = VKD3D_VIEW_TYPE_IMAGE;
     if (!vkd3d_setup_texture_uav_view(device, resource, desc, &key.u.texture))
         return NULL;
 
-    return vkd3d_view_map_create_view(&resource->view_map, device, &key);
+    view = vkd3d_view_map_create_view(&resource->view_map, device, &key);
+    /* Stereo: attach the same view on the twin image (no-op for mono resources). */
+    vkd3d_stereo_view_get_twin(device, resource, view, &key);
+    return view;
 }
 
 static bool vkd3d_setup_texture_srv_view(struct d3d12_device *device,
@@ -7137,6 +7275,7 @@ static struct vkd3d_view *vkd3d_create_texture_srv_view(struct d3d12_device *dev
         struct d3d12_resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
 {
     struct vkd3d_view_key key;
+    struct vkd3d_view *view;
     key.view_type = VKD3D_VIEW_TYPE_IMAGE;
     if (!vkd3d_setup_texture_srv_view(device, resource, desc, &key.u.texture))
         return false;
@@ -7171,7 +7310,10 @@ static struct vkd3d_view *vkd3d_create_texture_srv_view(struct d3d12_device *dev
         }
     }
 
-    return vkd3d_view_map_create_view(&resource->view_map, device, &key);
+    view = vkd3d_view_map_create_view(&resource->view_map, device, &key);
+    /* Stereo: attach the same view on the twin image (no-op for mono resources). */
+    vkd3d_stereo_view_get_twin(device, resource, view, &key);
+    return view;
 }
 
 static void vkd3d_create_texture_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
@@ -7183,6 +7325,7 @@ static void vkd3d_create_texture_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
     VkDescriptorGetInfoEXT get_info;
     struct vkd3d_view *view = NULL;
     VkDescriptorImageInfo image;
+    size_t half;
 
     if (!resource)
     {
@@ -7206,6 +7349,20 @@ static void vkd3d_create_texture_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
     VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
             device->device_info.descriptor_buffer_properties.sampledImageDescriptorSize,
             d.payload));
+
+    /* Stereo: eye 1 is the same view on the twin image, or an identical copy for mono resources. */
+    if ((half = vkd3d_stereo_heap_payload_half(device, d.payload)))
+    {
+        if (view && view->stereo_twin)
+        {
+            image.imageView = view->stereo_twin->vk_image_view;
+            VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
+                    device->device_info.descriptor_buffer_properties.sampledImageDescriptorSize,
+                    d.payload + half));
+        }
+        else
+            memcpy(d.payload + half, d.payload, device->bindless_state.cbv_srv_uav_size);
+    }
 }
 
 static void vkd3d_create_texture_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
@@ -7220,6 +7377,8 @@ static void vkd3d_create_texture_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     VkImageDescriptorInfoEXT image_info;
     struct d3d12_desc_split_embedded d;
     VkHostAddressRangeEXT desc_range;
+    VkImage stereo_twin_image;
+    size_t half;
 
     d = d3d12_desc_decode_embedded_resource_va(desc_va);
 
@@ -7244,6 +7403,19 @@ static void vkd3d_create_texture_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     desc_range.size = device->bindless_state.heap.sampled_image_size;
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+
+    /* Stereo: eye 1 is the same view on the twin image (pImage non-NULL implies resource != NULL),
+     * or an identical copy for mono resources and NULL descriptors. */
+    if ((half = vkd3d_stereo_heap_payload_half(device, d.payload)))
+    {
+        stereo_twin_image = desc_info.data.pImage ? vkd3d_stereo_resource_twin_image(device, resource) : VK_NULL_HANDLE;
+        if (stereo_twin_image)
+        {
+            create_info.view_desc.image = stereo_twin_image;
+            VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+        }
+        memcpy(d.payload + half, stack_payload, device->bindless_state.cbv_srv_uav_size);
+    }
 }
 
 static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
@@ -7259,6 +7431,7 @@ static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
     struct vkd3d_view *view = NULL;
     uint32_t vk_write_count = 0;
     struct d3d12_desc_split d;
+    uint32_t stereo_set = 0;
     uint32_t info_index;
     void *payload;
 
@@ -7286,6 +7459,7 @@ static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
     d.view->info.image.flags = VKD3D_DESCRIPTOR_FLAG_IMAGE_VIEW | VKD3D_DESCRIPTOR_FLAG_NON_NULL;
     d.types->set_info_mask = 1u << info_index;
     d.types->single_binding = binding;
+    stereo_set = binding.set;
 
     if (d3d12_device_uses_descriptor_buffers(device))
     {
@@ -7341,6 +7515,26 @@ static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
     vkd3d_descriptor_debug_write_descriptor(d.heap->descriptor_heap_info.host_ptr,
             d.heap->cookie, d.offset,
             VKD3D_DESCRIPTOR_QA_TYPE_SAMPLED_IMAGE_BIT, d.view->qa_cookie);
+
+    /* Stereo: mirror every set into the shadow half, then put the twin view into the typed image
+     * slot for stereo resources. stereo_half is only set on descriptor-buffer heaps; legacy sets
+     * cannot be rebased per eye and never get here. */
+    if (d.heap->stereo_half)
+    {
+        vkd3d_stereo_heap_mirror_split(device, &d);
+        if (view && view->stereo_twin && d3d12_device_uses_descriptor_buffers(device))
+        {
+            descriptor_info.image.imageView = view->stereo_twin->vk_image_view;
+            get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+            get_info.pNext = NULL;
+            get_info.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            get_info.data.pSampledImage = &descriptor_info.image;
+            payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, stereo_set, d.offset);
+            VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
+                    device->device_info.descriptor_buffer_properties.sampledImageDescriptorSize,
+                    (uint8_t *)payload + d.heap->stereo_half));
+        }
+    }
 }
 
 void d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
@@ -7365,8 +7559,16 @@ void d3d12_desc_create_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    /* Stereo: an SRV (even of a stereo texture) is not a UAV write path; clear the slot's mark. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, false);
+
     if (is_buffer)
+    {
         vkd3d_create_buffer_srv_heap(desc_va, device, resource, desc);
+        /* Stereo: buffers have no twin, eye 1 gets an identical copy. Texture paths mirror themselves. */
+        vkd3d_stereo_heap_mirror_payload(device, d3d12_desc_decode_embedded_resource_va(desc_va).payload,
+                device->bindless_state.cbv_srv_uav_size);
+    }
     else
         vkd3d_create_texture_srv_heap(desc_va, device, resource, desc);
 }
@@ -7393,8 +7595,16 @@ void d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    /* Stereo: an SRV (even of a stereo texture) is not a UAV write path; clear the slot's mark. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, false);
+
     if (is_buffer)
+    {
         vkd3d_create_buffer_srv_embedded(desc_va, device, resource, desc);
+        /* Stereo: buffers have no twin, eye 1 gets an identical copy. Texture paths mirror themselves. */
+        vkd3d_stereo_heap_mirror_payload(device, d3d12_desc_decode_embedded_resource_va(desc_va).payload,
+                device->bindless_state.cbv_srv_uav_size);
+    }
     else
         vkd3d_create_texture_srv_embedded(desc_va, device, resource, desc);
 }
@@ -7421,8 +7631,19 @@ void d3d12_desc_create_srv(vkd3d_cpu_descriptor_va_t desc_va,
         return;
     }
 
+    /* Stereo: an SRV (even of a stereo texture) is not a UAV write path; clear the slot's mark. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, false);
+
     if (is_buffer)
+    {
         vkd3d_create_buffer_srv(desc_va, device, resource, desc);
+        /* Stereo: buffers have no twin, eye 1 gets an identical copy. Texture paths mirror themselves. */
+        if (device->stereo.enabled)
+        {
+            struct d3d12_desc_split d = d3d12_desc_decode_va(desc_va);
+            vkd3d_stereo_heap_mirror_split(device, &d);
+        }
+    }
     else
         vkd3d_create_texture_srv(desc_va, device, resource, desc);
 }
@@ -8078,6 +8299,8 @@ static void vkd3d_create_texture_uav_heap(vkd3d_cpu_descriptor_va_t desc_va,
     VkImageDescriptorInfoEXT image_info;
     struct d3d12_desc_split_embedded d;
     VkHostAddressRangeEXT desc_range;
+    VkImage stereo_twin_image;
+    size_t half;
 
     d = d3d12_desc_decode_embedded_resource_va_with_metadata(desc_va,
             device->bindless_state.packed_metadata_offset, stack_payload);
@@ -8115,6 +8338,19 @@ static void vkd3d_create_texture_uav_heap(vkd3d_cpu_descriptor_va_t desc_va,
     desc_range.size = device->bindless_state.heap.storage_image_size;
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+
+    /* Stereo: eye 1 is the same view on the twin image (pImage non-NULL implies resource != NULL),
+     * or an identical copy for mono resources and NULL descriptors. Metadata stays single. */
+    if ((half = vkd3d_stereo_heap_payload_half(device, d.payload)))
+    {
+        stereo_twin_image = desc_info.data.pImage ? vkd3d_stereo_resource_twin_image(device, resource) : VK_NULL_HANDLE;
+        if (stereo_twin_image)
+        {
+            create_info.view_desc.image = stereo_twin_image;
+            VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+        }
+        memcpy(d.payload + half, stack_payload, device->bindless_state.cbv_srv_uav_size);
+    }
 }
 
 static void vkd3d_create_texture_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va,
@@ -8128,6 +8364,7 @@ static void vkd3d_create_texture_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va,
     VkDescriptorGetInfoEXT get_info;
     struct vkd3d_view *view = NULL;
     VkDescriptorImageInfo image;
+    size_t half;
 
     d = d3d12_desc_decode_embedded_resource_va(desc_va);
     m = d3d12_desc_decode_metadata(device, desc_va);
@@ -8172,6 +8409,20 @@ static void vkd3d_create_texture_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, device->bindless_state.packed_raw_buffer_offset,
                 device->device_info.descriptor_buffer_properties.robustStorageBufferDescriptorSize);
     }
+
+    /* Stereo: eye 1 = identical bytes (including the cleared sibling raw slot), then the storage
+     * image slot is overwritten with the twin view for stereo resources. Metadata stays single. */
+    if ((half = vkd3d_stereo_heap_payload_half(device, d.payload)))
+    {
+        memcpy(d.payload + half, d.payload, device->bindless_state.cbv_srv_uav_size);
+        if (view && view->stereo_twin)
+        {
+            image.imageView = view->stereo_twin->vk_image_view;
+            VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
+                    device->device_info.descriptor_buffer_properties.storageImageDescriptorSize,
+                    d.payload + half));
+        }
+    }
 }
 
 static void vkd3d_create_texture_uav(vkd3d_cpu_descriptor_va_t desc_va,
@@ -8188,6 +8439,7 @@ static void vkd3d_create_texture_uav(vkd3d_cpu_descriptor_va_t desc_va,
     struct vkd3d_view *view = NULL;
     uint32_t vk_write_count = 0;
     struct d3d12_desc_split d;
+    uint32_t stereo_set = 0;
     uint32_t info_index;
     void *payload;
 
@@ -8216,6 +8468,7 @@ static void vkd3d_create_texture_uav(vkd3d_cpu_descriptor_va_t desc_va,
             view->info.texture.vk_view_type, &vk_subresource_range, resource, desc);
     d.types->set_info_mask = 1u << info_index;
     d.types->single_binding = binding;
+    stereo_set = binding.set;
 
     if (d3d12_device_uses_descriptor_buffers(device))
     {
@@ -8271,6 +8524,26 @@ static void vkd3d_create_texture_uav(vkd3d_cpu_descriptor_va_t desc_va,
     vkd3d_descriptor_debug_write_descriptor(d.heap->descriptor_heap_info.host_ptr,
             d.heap->cookie, d.offset,
             VKD3D_DESCRIPTOR_QA_TYPE_STORAGE_IMAGE_BIT, d.view->qa_cookie);
+
+    /* Stereo: mirror every set into the shadow half, then put the twin view into the typed image
+     * slot for stereo resources. stereo_half is only set on descriptor-buffer heaps; legacy sets
+     * cannot be rebased per eye and never get here. */
+    if (d.heap->stereo_half)
+    {
+        vkd3d_stereo_heap_mirror_split(device, &d);
+        if (view && view->stereo_twin && d3d12_device_uses_descriptor_buffers(device))
+        {
+            descriptor_info.image.imageView = view->stereo_twin->vk_image_view;
+            get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+            get_info.pNext = NULL;
+            get_info.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            get_info.data.pStorageImage = &descriptor_info.image;
+            payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, stereo_set, d.offset);
+            VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
+                    device->device_info.descriptor_buffer_properties.storageImageDescriptorSize,
+                    (uint8_t *)payload + d.heap->stereo_half));
+        }
+    }
 }
 
 void d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
@@ -8297,8 +8570,16 @@ void d3d12_desc_create_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_
     if (counter_resource && (!resource || !is_buffer))
         FIXME("Ignoring counter resource %p.\n", counter_resource);
 
+    /* Stereo: this slot now holds a UAV of a stereo texture, or it no longer does. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, !is_buffer && vkd3d_stereo_heap_uav_is_stereo(device, resource));
+
     if (is_buffer)
+    {
         vkd3d_create_buffer_uav_heap(desc_va, device, resource, counter_resource, desc);
+        /* Stereo: buffers have no twin, eye 1 gets an identical copy. Texture paths mirror themselves. */
+        vkd3d_stereo_heap_mirror_payload(device, d3d12_desc_decode_embedded_resource_va(desc_va).payload,
+                device->bindless_state.cbv_srv_uav_size);
+    }
     else
         vkd3d_create_texture_uav_heap(desc_va, device, resource, desc);
 }
@@ -8327,8 +8608,16 @@ void d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va, struct d3
     if (counter_resource && (!resource || !is_buffer))
         FIXME("Ignoring counter resource %p.\n", counter_resource);
 
+    /* Stereo: this slot now holds a UAV of a stereo texture, or it no longer does. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, !is_buffer && vkd3d_stereo_heap_uav_is_stereo(device, resource));
+
     if (is_buffer)
+    {
         vkd3d_create_buffer_uav_embedded(desc_va, device, resource, counter_resource, desc);
+        /* Stereo: buffers have no twin, eye 1 gets an identical copy. Texture paths mirror themselves. */
+        vkd3d_stereo_heap_mirror_payload(device, d3d12_desc_decode_embedded_resource_va(desc_va).payload,
+                device->bindless_state.cbv_srv_uav_size);
+    }
     else
         vkd3d_create_texture_uav_embedded(desc_va, device, resource, desc);
 }
@@ -8357,8 +8646,19 @@ void d3d12_desc_create_uav(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_devic
     if (counter_resource && (!resource || !is_buffer))
         FIXME("Ignoring counter resource %p.\n", counter_resource);
 
+    /* Stereo: this slot now holds a UAV of a stereo texture, or it no longer does. */
+    vkd3d_stereo_heap_mark_uav(device, desc_va, !is_buffer && vkd3d_stereo_heap_uav_is_stereo(device, resource));
+
     if (is_buffer)
+    {
         vkd3d_create_buffer_uav(desc_va, device, resource, counter_resource, desc);
+        /* Stereo: buffers have no twin, eye 1 gets an identical copy. Texture paths mirror themselves. */
+        if (device->stereo.enabled)
+        {
+            struct d3d12_desc_split d = d3d12_desc_decode_va(desc_va);
+            vkd3d_stereo_heap_mirror_split(device, &d);
+        }
+    }
     else
         vkd3d_create_texture_uav(desc_va, device, resource, desc);
 }
@@ -8939,6 +9239,10 @@ void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_dev
 
     view_extent = d3d12_resource_get_view_subresource_extent(resource, view);
 
+    /* Stereo: the eye-1 attachment is reached through rtv_desc->view->stereo_twin
+     * (d3d12_rtv_desc is frozen at 32 bytes, so the desc itself does not grow). */
+    vkd3d_stereo_view_get_twin(device, resource, view, &key);
+
     rtv_desc->sample_count = vk_samples_from_dxgi_sample_desc(&resource->desc.SampleDesc);
     rtv_desc->format = key.u.texture.format;
     rtv_desc->width = view_extent.width;
@@ -9032,6 +9336,9 @@ void d3d12_rtv_desc_create_dsv(struct d3d12_rtv_desc *dsv_desc, struct d3d12_dev
     vkd3d_descriptor_debug_register_view_cookie(device->descriptor_qa_global_info, view->cookie, resource->res.cookie);
 
     view_extent = d3d12_resource_get_view_subresource_extent(resource, view);
+
+    /* Stereo: the eye-1 attachment is reached through dsv_desc->view->stereo_twin. */
+    vkd3d_stereo_view_get_twin(device, resource, view, &key);
 
     dsv_desc->sample_count = vk_samples_from_dxgi_sample_desc(&resource->desc.SampleDesc);
     dsv_desc->format = key.u.texture.format;
@@ -9318,6 +9625,14 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_heap(struct d3d12_descrip
             descriptor_heap->descriptor_buffer.reserved_offset = alloc_size;
             alloc_size += device->device_info.descriptor_heap_properties.minResourceHeapReservedRange;
         }
+
+        /* Stereo: lay the whole heap image (red zone, descriptors, NULL + meta descriptors,
+         * reserved range; or payloads + planar metadata for a staging heap) out twice. The
+         * second image at +stereo_half is the eye-1 heap: reserved_offset and every index stay
+         * valid relative to its own base. The second red zone is written in
+         * d3d12_descriptor_heap_write_redzone_descriptors(). */
+        if ((descriptor_heap->stereo_half = vkd3d_stereo_heap_compute_half(device, &descriptor_heap->desc, alloc_size)))
+            alloc_size = descriptor_heap->stereo_half * 2;
     }
     else
     {
@@ -9393,7 +9708,9 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_heap(struct d3d12_descrip
         memset(descriptor_heap->descriptor_buffer.host_allocation, 0, alloc_size);
     }
 
-    descriptor_heap->descriptor_buffer.size = alloc_size;
+    /* The bound heap range is one eye image: vkCmdBindResourceHeapEXT() at base (eye 0) or
+     * base + stereo_half (eye 1) must not reach past the buffer or above maxResourceHeapSize. */
+    descriptor_heap->descriptor_buffer.size = descriptor_heap->stereo_half ? descriptor_heap->stereo_half : alloc_size;
 
     return S_OK;
 }
@@ -9514,6 +9831,12 @@ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descr
             set_count++;
         }
     }
+
+    /* Stereo: lay every set out twice; the image at +stereo_half is the eye-1 heap, bound by
+     * moving the descriptor buffer address while the per-set offsets stay the same. The second
+     * image is filled from the first in d3d12_descriptor_heap_init(). */
+    if ((descriptor_heap->stereo_half = vkd3d_stereo_heap_compute_half(device, &descriptor_heap->desc, total_alloc_size)))
+        total_alloc_size = descriptor_heap->stereo_half * 2;
 
     if (descriptor_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
     {
@@ -9913,8 +10236,11 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
     return S_OK;
 }
 
+/* shadow_offset: 0 writes the eye-0 image. Stereo passes heap->stereo_half to write the eye-1
+ * image, where the embedded raw-VA alias SSBO must point at the eye-1 descriptors. Only legal
+ * for descriptor-buffer heaps (host_allocation != NULL). */
 static void d3d12_descriptor_heap_update_extra_bindings(struct d3d12_descriptor_heap *descriptor_heap,
-        struct d3d12_device *device)
+        struct d3d12_device *device, VkDeviceSize shadow_offset)
 {
     VkDescriptorBufferInfo vk_buffer_info[VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS];
     VkWriteDescriptorSet vk_writes[VKD3D_BINDLESS_SET_MAX_EXTRA_BINDINGS];
@@ -9957,7 +10283,7 @@ static void d3d12_descriptor_heap_update_extra_bindings(struct d3d12_descriptor_
                         descriptor_heap->descriptor_buffer.offsets[set_index];
                 VK_CALL(vkGetDescriptorSetLayoutBindingOffsetEXT(device->vk_device,
                         set_info->vk_set_layout, binding_index, &binding_offset));
-                host_ptr += binding_offset;
+                host_ptr += binding_offset + shadow_offset;
             }
             else
                 host_ptr = NULL;
@@ -9980,8 +10306,9 @@ static void d3d12_descriptor_heap_update_extra_bindings(struct d3d12_descriptor_
                     {
                         /* Bind the descriptor buffer itself as an SSBO. */
                         vk_buffer->buffer = descriptor_heap->descriptor_buffer.vk_buffer;
+                        /* Stereo: the eye-1 image aliases its own descriptors (+shadow_offset). */
                         vk_buffer->offset = (uintptr_t)descriptor_heap->sets[0].mapped_set -
-                                (uintptr_t)descriptor_heap->descriptor_buffer.host_allocation;
+                                (uintptr_t)descriptor_heap->descriptor_buffer.host_allocation + shadow_offset;
                         vk_buffer->range = descriptor_heap->desc.NumDescriptors *
                                 d3d12_device_get_descriptor_handle_increment_size(device, descriptor_heap->desc.Type);
                     }
@@ -10143,6 +10470,15 @@ static void d3d12_descriptor_heap_write_redzone_descriptors(
 
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
 
+    /* Stereo: the eye-1 image carries its own red zone whose SSBO points at its own
+     * descriptors (base + stereo_half + redzone), never at eye 0's. */
+    if (descriptor_heap->stereo_half)
+    {
+        ssbo_range.address += descriptor_heap->stereo_half;
+        desc_range.address = host_memory + descriptor_heap->stereo_half;
+        VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+    }
+
     /* TODO: Can write QA descriptors here as well. For now we fallback to legacy path if we need pure debug options. */
 }
 
@@ -10199,7 +10535,7 @@ static HRESULT d3d12_descriptor_heap_init_legacy(struct d3d12_descriptor_heap *d
         descriptor_heap->fast_pointer_bank[fast_bank_pointer_index++] = descriptor_heap->raw_va_aux_buffer.host_ptr;
 
     if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
-        d3d12_descriptor_heap_update_extra_bindings(descriptor_heap, device);
+        d3d12_descriptor_heap_update_extra_bindings(descriptor_heap, device, 0);
 
     return S_OK;
 }
@@ -10241,6 +10577,17 @@ static HRESULT d3d12_descriptor_heap_init(struct d3d12_descriptor_heap *descript
         if (FAILED(hr = d3d12_descriptor_heap_init_legacy(descriptor_heap, device, desc)))
             goto fail;
 
+    if (descriptor_heap->stereo_half)
+    {
+        /* Stereo: the eye-1 image starts as an exact copy of eye 0 (null descriptors, extra
+         * bindings, zeroed meta slots). Self-referencing entries are then rewritten for the
+         * shadow: the embedded raw-VA alias SSBO here, the EXT_descriptor_heap red zone below. */
+        memcpy(descriptor_heap->descriptor_buffer.host_allocation + descriptor_heap->stereo_half,
+                descriptor_heap->descriptor_buffer.host_allocation, descriptor_heap->stereo_half);
+        if (!d3d12_device_use_descriptor_heap(device) && (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+            d3d12_descriptor_heap_update_extra_bindings(descriptor_heap, device, descriptor_heap->stereo_half);
+    }
+
     if (d3d12_device_use_descriptor_heap(device) && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
     {
@@ -10253,6 +10600,8 @@ static HRESULT d3d12_descriptor_heap_init(struct d3d12_descriptor_heap *descript
     d3d_destruction_notifier_init(&descriptor_heap->destruction_notifier,
             (IUnknown*)&descriptor_heap->ID3D12DescriptorHeap_iface);
     d3d12_device_add_ref(descriptor_heap->device);
+    /* Stereo: vkd3d_stereo_heap_register() runs in d3d12_descriptor_heap_create() once cpu_va
+     * is final, since the registry maps embedded payload pointers back to heap + slot. */
     return S_OK;
 
 fail:
@@ -10481,6 +10830,11 @@ HRESULT d3d12_descriptor_heap_create(struct d3d12_device *device,
         object->cpu_va.ptr = (SIZE_T)object->descriptors;
     }
 
+    /* Stereo: embedded CPU handles are raw payload pointers, the registry maps them back to
+     * stereo_half and to the heap + slot for the UAV bitmap it allocates here. No-op without a
+     * shadow half. Needs the final cpu_va above. */
+    vkd3d_stereo_heap_register(object);
+
     d3d12_descriptor_heap_init_descriptors(object);
 
     TRACE("Created descriptor heap %p.\n", object);
@@ -10508,6 +10862,9 @@ void d3d12_descriptor_heap_cleanup(struct d3d12_descriptor_heap *descriptor_heap
         d3d12_descriptor_heap_report_allocation(&descriptor_heap->desc);
     }
 #endif
+
+    /* Stereo: drop the registry entry before the host allocation goes away. */
+    vkd3d_stereo_heap_unregister(descriptor_heap);
 
     if (!descriptor_heap->device_allocation.vk_memory)
         vkd3d_free(descriptor_heap->host_memory);
@@ -11052,9 +11409,15 @@ static bool vkd3d_memory_info_decide_hvv_usage(
 static VkMemoryPropertyFlags vkd3d_memory_info_upload_hvv_memory_properties(
         const struct vkd3d_memory_topology *topology, const struct d3d12_device *device, bool is_hvv_use_allowed)
 {
-    if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_HOST_CACHED))
+    /* Stereo option A reads the app's constant buffers back on the CPU every frame to patch the view
+     * matrices per eye. ReBAR VRAM and plain HOST_COHERENT system memory are both write-combined, and
+     * CPU reads from them stall (measured on a dGPU: ~7 fps). Keep the UPLOAD heap CPU-cached instead. */
+    bool stereo_viewcb = vkd3d_stereo_viewcb_requested();
+
+    if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_HOST_CACHED) || stereo_viewcb)
     {
-        INFO("Topology: Forcing HOST_CACHED | HOST_COHERENT for UPLOAD heap.\n");
+        INFO("Topology: Forcing HOST_CACHED | HOST_COHERENT for UPLOAD heap%s.\n",
+                stereo_viewcb ? " (stereo view buffers are read on the CPU)" : "");
         return VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;

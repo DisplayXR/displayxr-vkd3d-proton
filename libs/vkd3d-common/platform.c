@@ -23,6 +23,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 static bool vkd3d_parse_linux_release(const char *release, uint32_t *major, uint32_t *minor, uint32_t *patch)
 {
@@ -384,12 +385,109 @@ enum vkd3d_application_engine_class vkd3d_get_engine_version(uint32_t *major, ui
 
 #endif
 
+/* vkd3d.conf: "NAME = value" lines, '#' comments, read once from VKD3D_CONFIG_FILE or else
+ * from the directory of the running executable. A game started by a store launcher gets no
+ * environment of ours, so this is how a per-game setup passes VKD3D_* options. The process
+ * environment wins over the file. */
+#define VKD3D_CONF_MAX_ENTRIES 128
+#define VKD3D_CONF_NAME_MAX 64
+#define VKD3D_CONF_VALUE_MAX 256
+
+static struct
+{
+    char name[VKD3D_CONF_NAME_MAX];
+    char value[VKD3D_CONF_VALUE_MAX];
+} vkd3d_conf_entries[VKD3D_CONF_MAX_ENTRIES];
+static unsigned int vkd3d_conf_count;
+
+static char *vkd3d_conf_trim(char *s)
+{
+    char *e;
+
+    while (*s == ' ' || *s == '\t')
+        s++;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = '\0';
+    if (e - s >= 2 && ((s[0] == '"' && e[-1] == '"') || (s[0] == '\'' && e[-1] == '\'')))
+    {
+        e[-1] = '\0';
+        s++;
+    }
+    return s;
+}
+
+static void vkd3d_conf_parse(FILE *f)
+{
+    char line[VKD3D_CONF_NAME_MAX + VKD3D_CONF_VALUE_MAX + 16];
+    char *eq, *name, *value, *hash;
+
+    while (fgets(line, sizeof(line), f) && vkd3d_conf_count < VKD3D_CONF_MAX_ENTRIES)
+    {
+        if ((hash = strchr(line, '#')))
+            *hash = '\0';
+        if (!(eq = strchr(line, '=')))
+            continue;
+        *eq = '\0';
+        name = vkd3d_conf_trim(line);
+        value = vkd3d_conf_trim(eq + 1);
+        if (!*name || strlen(name) >= VKD3D_CONF_NAME_MAX || strlen(value) >= VKD3D_CONF_VALUE_MAX)
+            continue;
+        strcpy(vkd3d_conf_entries[vkd3d_conf_count].name, name);
+        strcpy(vkd3d_conf_entries[vkd3d_conf_count].value, value);
+        vkd3d_conf_count++;
+    }
+}
+
+static bool vkd3d_conf_lookup(const char *name, char *value, size_t value_size)
+{
+    unsigned int i;
+
+    /* The last line for a name wins, as in an environment set twice. */
+    for (i = vkd3d_conf_count; i-- > 0;)
+    {
+        if (!strcmp(vkd3d_conf_entries[i].name, name))
+        {
+            snprintf(value, value_size, "%s", vkd3d_conf_entries[i].value);
+            return true;
+        }
+    }
+    return false;
+}
+
 #if defined(_WIN32)
+
+static INIT_ONCE vkd3d_conf_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK vkd3d_conf_load(PINIT_ONCE once, void *param, void **context)
+{
+    char path[MAX_PATH + 16];
+    char *slash;
+    DWORD len;
+    FILE *f;
+
+    len = GetEnvironmentVariableA("VKD3D_CONFIG_FILE", path, MAX_PATH);
+    if (!len || len >= MAX_PATH)
+    {
+        len = GetModuleFileNameA(NULL, path, MAX_PATH);
+        if (!len || len >= MAX_PATH)
+            return TRUE;
+        if (!(slash = strrchr(path, '\\')))
+            return TRUE;
+        strcpy(slash + 1, "vkd3d.conf");
+    }
+    if ((f = fopen(path, "r")))
+    {
+        vkd3d_conf_parse(f);
+        fclose(f);
+    }
+    return TRUE;
+}
 
 bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
 {
     DWORD len;
-    
+
     assert(value);
     assert(value_size > 0);
 
@@ -399,11 +497,49 @@ bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
         return true;
     }
 
+    InitOnceExecuteOnce(&vkd3d_conf_once, vkd3d_conf_load, NULL, NULL);
+    if (vkd3d_conf_lookup(name, value, value_size))
+        return true;
+
     value[0] = '\0';
     return false;
 }
 
 #else
+
+#include <pthread.h>
+#include <unistd.h>
+
+static pthread_once_t vkd3d_conf_once = PTHREAD_ONCE_INIT;
+
+static void vkd3d_conf_load(void)
+{
+    char path[4096];
+    const char *env;
+    ssize_t len;
+    char *slash;
+    FILE *f;
+
+    if ((env = getenv("VKD3D_CONFIG_FILE")) && *env)
+    {
+        snprintf(path, sizeof(path), "%s", env);
+    }
+    else
+    {
+        len = readlink("/proc/self/exe", path, sizeof(path) - 16);
+        if (len <= 0)
+            return;
+        path[len] = '\0';
+        if (!(slash = strrchr(path, '/')))
+            return;
+        strcpy(slash + 1, "vkd3d.conf");
+    }
+    if ((f = fopen(path, "r")))
+    {
+        vkd3d_conf_parse(f);
+        fclose(f);
+    }
+}
 
 bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
 {
@@ -417,6 +553,10 @@ bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
         snprintf(value, value_size, "%s", env_value);
         return true;
     }
+
+    pthread_once(&vkd3d_conf_once, vkd3d_conf_load);
+    if (vkd3d_conf_lookup(name, value, value_size))
+        return true;
 
     value[0] = '\0';
     return false;

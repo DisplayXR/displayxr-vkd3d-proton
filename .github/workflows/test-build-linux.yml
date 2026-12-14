@@ -1,10 +1,24 @@
 name: Test Builds on Linux
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  # Push runs only on main; branch work is covered by its pull request, and any
+  # branch can still be built by hand (workflow_dispatch).
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-set-linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     container: archlinux/archlinux:multilib-devel
 
     steps:

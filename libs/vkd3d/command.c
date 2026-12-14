@@ -20,6 +20,8 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "stereo_heap.h"
+#include "stereo_viewcb.h"
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_swapchain_factory.h"
 #include "vkd3d_descriptor_debug.h"
@@ -4267,8 +4269,10 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
     VkImageMemoryBarrier2 image_barriers[2];
     VkRenderingInfo rendering_info;
     bool requires_discard_barrier;
+    struct vkd3d_view *twin_view;
     VkPipelineStageFlags2 stages;
     uint32_t plane_write_mask, i;
+    unsigned int eye;
     VkDependencyInfo dep_info;
     bool separate_ds_layouts;
     VkExtent3D view_extent;
@@ -4490,21 +4494,38 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
     {
         VKD3D_BREADCRUMB_TAG("clear-barrier");
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+        vkd3d_stereo_mirror_image_barriers(list, &dep_info);
         d3d12_command_list_check_render_pass_validation(list, NULL, true);
     }
 
     if (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
     {
-        VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+        /* Stereo (T1): record the same clear pass once per eye. The twin view
+         * (T2, vkd3d_view.stereo_twin) only swaps the attachment image; the twin
+         * is already in rp_layouts because the barrier above was mirrored. */
+        twin_view = resource->stereo_twin.image ? view->stereo_twin : NULL;
+        if (resource->stereo_twin.image && !twin_view)
+            FIXME_ONCE("Stereo: no twin view for clear of cookie %u, eye 1 not cleared.\n", resource->res.cookie.index);
 
-        if (!clear_op)
+        for (eye = 0; eye < (twin_view ? 2u : 1u); eye++)
         {
-            d3d12_command_list_clear_attachment_inline(list, resource, view, 0,
-                    clear_aspects, clear_value, rect_count, rects);
-        }
+            if (eye)
+            {
+                attachment_info.imageView = twin_view->vk_image_view;
+                stencil_attachment_info.imageView = twin_view->vk_image_view;
+            }
 
-        VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
-        d3d12_command_list_sync_tiler_renderpass_writes(list, &rendering_info);
+            VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+
+            if (!clear_op)
+            {
+                d3d12_command_list_clear_attachment_inline(list, resource, view, 0,
+                        clear_aspects, clear_value, rect_count, rects);
+            }
+
+            VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+            d3d12_command_list_sync_tiler_renderpass_writes(list, &rendering_info);
+        }
     }
 
     dep_info.imageMemoryBarrierCount = 0;
@@ -4550,6 +4571,7 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
     {
         VKD3D_BREADCRUMB_TAG("clear-barrier");
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+        vkd3d_stereo_mirror_image_barriers(list, &dep_info);
         d3d12_command_list_check_render_pass_validation(list, NULL, true);
     }
 
@@ -4647,6 +4669,7 @@ static void d3d12_command_list_discard_attachment_barrier(struct d3d12_command_l
     dep_info.pImageMemoryBarriers = &barrier;
 
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    vkd3d_stereo_mirror_image_barriers(list, &dep_info);
 }
 
 enum vkd3d_render_pass_transition_mode
@@ -4953,6 +4976,8 @@ static void d3d12_command_list_emit_render_pass_transition(struct d3d12_command_
 
     d3d12_command_list_check_end_of_command_list_cleanup(list);
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    /* Stereo (T1): the twins enter / leave the render pass layouts in lockstep. */
+    vkd3d_stereo_mirror_image_barriers(list, &dep_info);
     d3d12_command_list_check_render_pass_validation(list, NULL, true);
 }
 
@@ -6598,6 +6623,8 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
         vkd3d_free(list->subresource_tracking);
         vkd3d_free(list->query_resolves);
         vkd3d_free(list->dgc_batch.draws);
+        vkd3d_free(list->stereo_viewcb_staging);
+        vkd3d_stereo_depth_notes_release(&list->stereo_depth_notes);
         hash_map_free(&list->query_resolve_lut);
         d3d12_command_list_free_rtas_batch(list);
 
@@ -6836,6 +6863,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
 
     list->rendering_info.state_flags |= VKD3D_RENDERING_END_OF_COMMAND_LIST;
     d3d12_command_list_decay_tracked_state(list);
+
+    /* Auto-convergence: this list's depth evidence goes into the device's frame table. */
+    vkd3d_stereo_depth_notes_flush(list->device, &list->stereo_depth_notes);
 
     if (!d3d12_command_list_gather_pending_queries(list))
         d3d12_command_list_mark_as_invalid(list, "Failed to gather virtual queries.\n");
@@ -7167,6 +7197,9 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
 
     list->has_replaced_shaders = false;
 
+    /* Normally flushed at Close already. */
+    vkd3d_stereo_depth_notes_release(&list->stereo_depth_notes);
+
     list->init_transitions_count = 0;
     list->query_ranges.count = 0;
     list->active_queries_count = 0;
@@ -7187,6 +7220,10 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->query_resolve_count = 0;
     list->submit_allocator = NULL;
     list->dgc_batch.draws_count = 0;
+
+    /* Stereo eye block starts disabled; the convergence word is the plane at record time. */
+    memset(&list->stereo, 0, sizeof(list->stereo));
+    list->stereo.push_words[2] = float_bits_to_uint32(list->device->stereo.conv_live);
 
 #ifdef VKD3D_ENABLE_PROFILING
     vkd3d_timestamp_profiler_reset_command_list(list->device->timestamp_profiler, list);
@@ -8049,6 +8086,15 @@ static void d3d12_command_list_fetch_root_parameter_uniform_block_data(struct d3
         dst_data->root_constants[first_table_offset + table->table_index] =
                 bindings->descriptor_tables[root_parameter_index];
     }
+
+    /* Stereo eye block, see d3d12_command_list_stereo_push_block(). */
+    if (list->device->stereo.enabled && root_signature->stereo_push_offset != UINT32_MAX &&
+            root_signature->stereo_push_offset / sizeof(uint32_t) + ARRAY_SIZE(list->stereo.push_words) <=
+            ARRAY_SIZE(dst_data->root_constants))
+    {
+        memcpy(&dst_data->root_constants[root_signature->stereo_push_offset / sizeof(uint32_t)],
+                list->stereo.push_words, sizeof(list->stereo.push_words));
+    }
 }
 
 void d3d12_command_list_fetch_root_parameter_data(struct d3d12_command_list *list,
@@ -8764,6 +8810,10 @@ static void d3d12_command_list_begin_rendering(struct d3d12_command_list *list)
 
     suspend_resume = list->device->workarounds.tiler_suspend_resume;
 
+    if (list->device->stereo.stats_interval)
+        vkd3d_atomic_uint32_increment(&list->device->stereo.stats[VKD3D_STEREO_STAT_RENDER_PASSES],
+                vkd3d_memory_order_relaxed);
+
     if (suspend_resume && !list->cmd.suspend_resume.block_resume)
     {
         struct d3d12_command_list_render_pass_suspend_resume_compat *resume = &list->cmd.suspend_resume.resume;
@@ -8925,6 +8975,1029 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
 
     d3d12_command_list_handle_active_queries(list, false);
     return true;
+}
+
+/* Stereo per-eye replay (the stereo design notes, section 3).
+ *
+ * Every draw that targets a stereo-tagged RTV/DSV and every dispatch that can
+ * write a stereo texture through a UAV of a bound descriptor table (see
+ * d3d12_command_list_stereo_dispatch_writes_stereo_uav) is recorded twice: eye 0 with the
+ * views and heap half the application bound, eye 1 with their twins
+ * (vkd3d_view.stereo_twin, heap base + stereo_half). The per-eye block
+ * {sepL, sepR, conv, flags} is pushed at root_signature->stereo_push_offset
+ * right before the Vulkan command, after every other state update, so a root
+ * constant update can never clobber it. The command list state is restored
+ * after eye 1, so nothing outside the replay observes the substitution.
+ * Bundles need no work: their closures call the primary's vtable, so these
+ * hooks see every bundle draw. Everything here is inert unless
+ * device->stereo.enabled. */
+
+static inline void d3d12_command_list_stereo_stat(const struct d3d12_command_list *list,
+        enum vkd3d_stereo_stat stat)
+{
+    if (list->device->stereo.stats_interval)
+        vkd3d_atomic_uint32_increment(&list->device->stereo.stats[stat], vkd3d_memory_order_relaxed);
+}
+
+enum d3d12_command_list_stereo_replay_kind
+{
+    VKD3D_STEREO_REPLAY_NONE = 0,
+    /* Stereo target bound, depth test off or no DSV (deferred lighting, post,
+     * HUD): the shift is disabled, the pass runs once per eye on per-eye inputs. */
+    VKD3D_STEREO_REPLAY_SCREEN_SPACE,
+    /* Stereo target bound, depth test on: the shift stays on and the mono pass
+     * gets this eye's separation in both sepL and sepR, as the DXVK fork does. */
+    VKD3D_STEREO_REPLAY_GEOMETRY,
+    /* The compute shader declares a texture UAV and a bound descriptor table's UAV
+     * range covers a stereo-texture UAV in the bound CBV_SRV_UAV heap (or
+     * VKD3D_STEREO_DISPATCH_REPLAY=all / the STEREO_DISPATCH quirk). */
+    VKD3D_STEREO_REPLAY_COMPUTE,
+};
+
+typedef void (*d3d12_command_list_stereo_body_fn)(struct d3d12_command_list *list, void *ctx);
+
+/* list->stereo.push_words is the raw image of T4's block. */
+STATIC_ASSERT(sizeof(((struct d3d12_command_list *)NULL)->stereo.push_words) ==
+        sizeof(struct vkd3d_shader_stereo_push_block));
+
+static bool d3d12_command_list_stereo_has_push_block(const struct d3d12_root_signature *root_signature)
+{
+    return root_signature->stereo_push_offset != UINT32_MAX;
+}
+
+static void d3d12_command_list_stereo_dirty_push_ubo(struct vkd3d_pipeline_bindings *bindings)
+{
+    const struct d3d12_root_signature *root_signature = bindings->root_signature;
+
+    if (!root_signature || !d3d12_command_list_stereo_has_push_block(root_signature))
+        return;
+
+    /* On the push-UBO fallback the block travels inside the uniform block that
+     * update_root_descriptors re-uploads on DESCRIPTOR_TABLE_OFFSETS dirt;
+     * fetch_root_parameter_uniform_block_data copies list->stereo.push_words. */
+    if ((root_signature->graphics.flags | root_signature->mesh.flags | root_signature->compute.flags) &
+            VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
+        bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+}
+
+static void d3d12_command_list_stereo_set_push_words(struct d3d12_command_list *list,
+        float sep_l, float sep_r, uint32_t flags)
+{
+    list->stereo.push_words[0] = float_bits_to_uint32(sep_l);
+    list->stereo.push_words[1] = float_bits_to_uint32(sep_r);
+    list->stereo.push_words[2] = float_bits_to_uint32(list->device->stereo.conv_live);
+    list->stereo.push_words[3] = flags;
+
+    d3d12_command_list_stereo_dirty_push_ubo(&list->graphics_bindings);
+    d3d12_command_list_stereo_dirty_push_ubo(&list->compute_bindings);
+}
+
+/* Pushes the current eye block. Called right before the Vulkan draw, dispatch
+ * or generated-commands call, i.e. after begin_render_pass / update_compute_state
+ * have pushed everything else. */
+static void d3d12_command_list_stereo_push_block(struct d3d12_command_list *list,
+        enum vkd3d_pipeline_type pipeline_type)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const struct d3d12_bind_point_layout *bind_point_layout;
+    const struct d3d12_root_signature *root_signature;
+    const struct vkd3d_pipeline_bindings *bindings;
+
+    if (!list->device->stereo.enabled)
+        return;
+
+    bindings = d3d12_command_list_get_bindings(list, pipeline_type);
+    if (!bindings || !(root_signature = bindings->root_signature))
+        return;
+
+    if (!d3d12_command_list_stereo_has_push_block(root_signature))
+        return;
+
+    bind_point_layout = d3d12_root_signature_get_layout(root_signature, pipeline_type);
+    if (!bind_point_layout)
+        return;
+
+    /* Carried by the uniform block instead, see d3d12_command_list_stereo_dirty_push_ubo(). */
+    if (bind_point_layout->flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
+        return;
+
+    if (d3d12_device_use_descriptor_heap(list->device))
+    {
+        VkPushDataInfoEXT info;
+        memset(&info, 0, sizeof(info));
+        info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+        info.offset = root_signature->stereo_push_offset;
+        info.data.address = list->stereo.push_words;
+        info.data.size = sizeof(list->stereo.push_words);
+        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
+    }
+    else if (bind_point_layout->vk_push_stages)
+    {
+        VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
+                bind_point_layout->vk_pipeline_layout, bind_point_layout->vk_push_stages,
+                root_signature->stereo_push_offset, sizeof(list->stereo.push_words),
+                list->stereo.push_words));
+    }
+}
+
+static bool d3d12_command_list_stereo_target_bound(const struct d3d12_command_list *list)
+{
+    unsigned int i;
+
+    for (i = 0; i < list->rendering_info.info.colorAttachmentCount; i++)
+        if (list->rtvs[i].view && list->rtvs[i].view->stereo_twin)
+            return true;
+
+    return list->dsv.view && list->dsv.view->stereo_twin;
+}
+
+static enum d3d12_command_list_stereo_replay_kind d3d12_command_list_stereo_classify_draw(
+        struct d3d12_command_list *list)
+{
+    if (list->stereo.replaying)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    d3d12_command_list_stereo_stat(list, VKD3D_STEREO_STAT_DRAWS);
+
+    if (!list->device->stereo.enabled)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    if (!d3d12_command_list_stereo_target_bound(list))
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    d3d12_command_list_stereo_stat(list, VKD3D_STEREO_STAT_DRAWS_STEREO_TARGET);
+
+    /* Depth test is static in the PSO; only bounds, write mask and bias are dynamic. */
+    if (list->dsv.view && d3d12_pipeline_state_is_graphics(list->state) &&
+            list->state->graphics.ds_desc.depthTestEnable)
+    {
+        /* Auto-convergence evidence: depth-tested draws per stereo depth buffer. */
+        if (list->device->stereo.autoconv && list->dsv.view->stereo_twin && list->dsv.resource)
+            vkd3d_stereo_depth_note_draw(&list->stereo_depth_notes, list->dsv.resource,
+                    list->state->graphics.ds_desc.depthCompareOp);
+
+        d3d12_command_list_stereo_stat(list, VKD3D_STEREO_STAT_REPLAY_GEOMETRY);
+        return VKD3D_STEREO_REPLAY_GEOMETRY;
+    }
+
+    d3d12_command_list_stereo_stat(list, VKD3D_STEREO_STAT_REPLAY_SCREEN);
+    return VKD3D_STEREO_REPLAY_SCREEN_SPACE;
+}
+
+/* The compute replay rule: a dispatch runs once per eye only if it can WRITE a
+ * stereo-twinned texture through a UAV. Two tests, compile-time then bind-time:
+ *
+ * 1. The compute shader's stereo dispatch class (bits 30-31 of its meta flags,
+ *    dxil.c): a shader that declares no texture UAV cannot write a twinned texture
+ *    whatever its tables cover, so it runs once. This is what separates a buffer-only
+ *    simulation step from post-processing when the descriptor tables are unbounded
+ *    and so always intersect some stereo UAV slot.
+ * 2. For every descriptor-table root parameter of the compute root signature, the
+ *    bound table base slot (compute_bindings.descriptor_tables[root_parameter_index],
+ *    the heap descriptor index SetComputeRootDescriptorTable decoded from the GPU
+ *    handle, exactly what update_descriptor_table_offsets pushes to the shader) plus
+ *    each UAV range's OffsetInDescriptorsFromTableStart (binding->descriptor_offset)
+ *    and NumDescriptors (binding->register_count, UINT32_MAX when unbounded) names a
+ *    slot range of the bound CBV_SRV_UAV heap; the heap's stereo-UAV bitmap
+ *    (stereo_heap.c) says whether any slot in it currently holds a UAV of a stereo
+ *    texture. Root UAV descriptors are raw buffer VAs, buffers are never twinned, so
+ *    they never count. When dxil.c recorded the shader's texture UAV registers
+ *    (vkd3d_shader_meta.stereo_uav_texture_registers, all single space-0 registers),
+ *    only the slots of those registers are checked: Unreal declares 16-UAV tables in a
+ *    per-dispatch descriptor ring and uses 1-3, so the unused tail covers the next
+ *    dispatches' descriptors (or a stale lap's), and a mono dispatch was replayed on
+ *    the frames where one of them was a stereo texture UAV.
+ *
+ * A dispatch that only reads stereo textures while writing mono outputs cannot be
+ * made per-eye anyway and must not run twice (an in-place simulation step would
+ * advance twice per frame). */
+
+/* The heap slot range a UAV binding of a bound compute descriptor table covers. */
+static void d3d12_command_list_stereo_uav_range_slots(const struct d3d12_command_list *list,
+        unsigned int root_parameter_index, const struct vkd3d_shader_resource_binding *binding,
+        uint32_t *first, uint32_t *count)
+{
+    /* A table the application never set reads as base 0 here, as it does for the
+     * shader; there is no separate "unbound" state to skip. */
+    uint32_t base = list->compute_bindings.descriptor_tables[root_parameter_index];
+
+    *first = base + binding->descriptor_offset;
+    if (*first < base)
+        *first = UINT32_MAX;
+    *count = binding->register_count;
+}
+
+/* vkd3d_shader_meta.stereo_uav_texture_registers of the bound compute shader, 0 when unknown. */
+static uint32_t d3d12_command_list_stereo_compute_uav_registers(const struct d3d12_command_list *list)
+{
+    if (list->state && list->state->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+        return list->state->compute.code.meta.stereo_uav_texture_registers;
+    return 0;
+}
+
+/* The slot of each declared register that falls in a UAV binding of base register
+ * register_index, slots [first, +count). */
+static bool d3d12_command_list_stereo_uav_registers_have_stereo(const struct d3d12_descriptor_heap *heap,
+        uint32_t registers, uint32_t register_index, uint32_t first, uint32_t count,
+        uint32_t *probe_first, uint32_t *probe_count)
+{
+    uint32_t r, slot;
+
+    if (first == UINT32_MAX)
+        return false;
+
+    while (registers)
+    {
+        r = vkd3d_bitmask_iter32(&registers);
+        if (r < register_index || (count != UINT32_MAX && r - register_index >= count))
+            continue;
+        slot = first + (r - register_index);
+        if (slot < first)
+            continue;
+        if (vkd3d_stereo_heap_uav_range_has_stereo(heap, slot, 1))
+        {
+            *probe_first = slot;
+            *probe_count = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Test 2 above. Returns true and the first matching range when a replay is due;
+ * *probe_first / *probe_count report the first UAV range examined otherwise
+ * (UINT32_MAX / 0 when the tables hold no UAV range). */
+static bool d3d12_command_list_stereo_dispatch_writes_stereo_uav(const struct d3d12_command_list *list,
+        const struct d3d12_root_signature *root_signature,
+        uint32_t *probe_first, uint32_t *probe_count)
+{
+    const struct d3d12_descriptor_heap *heap = list->descriptor_heap.buffers.resource.heap;
+    const struct vkd3d_shader_resource_binding *binding;
+    const struct vkd3d_shader_descriptor_table *table;
+    unsigned int root_parameter_index, i;
+    uint64_t descriptor_table_mask;
+    uint32_t first, count, registers;
+    bool probed = false;
+
+    *probe_first = UINT32_MAX;
+    *probe_count = 0;
+
+    /* The declared texture UAV registers, when dxil.c recorded them and all are single
+     * space-0 registers below u31 (bit 31 = something else: check whole ranges). */
+    registers = d3d12_command_list_stereo_compute_uav_registers(list);
+    if (registers & (1u << 31))
+        registers = 0;
+
+    /* The common case: no stereo texture UAV lives in this heap at all. */
+    if (!heap->stereo_uav_bitmap || !heap->stereo_uav_count)
+        return false;
+
+    descriptor_table_mask = root_signature->descriptor_table_mask;
+    while (descriptor_table_mask)
+    {
+        root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
+        table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
+
+        /* d3d12_root_signature_init_root_descriptor_tables emits one binding per
+         * (range, bindless set) pair; every UAV range yields at least its raw-VA aux
+         * binding, so each UAV range is seen here (possibly more than once). */
+        for (i = 0; i < table->binding_count; i++)
+        {
+            binding = &table->first_binding[i];
+            if (binding->type != VKD3D_SHADER_DESCRIPTOR_TYPE_UAV)
+                continue;
+
+            d3d12_command_list_stereo_uav_range_slots(list, root_parameter_index, binding, &first, &count);
+
+            if (!probed)
+            {
+                *probe_first = first;
+                *probe_count = count;
+                probed = true;
+            }
+
+            if (registers && binding->register_space == 0)
+            {
+                /* Only the slots of the texture UAV registers the shader declares: a table
+                 * declared wider than the shader's use (UE: 16 UAVs, 1-3 used) runs into
+                 * the next dispatches' descriptors of a ring, which may be stereo. */
+                if (d3d12_command_list_stereo_uav_registers_have_stereo(heap, registers,
+                        binding->register_index, first, count, probe_first, probe_count))
+                    return true;
+                continue;
+            }
+
+            if (vkd3d_stereo_heap_uav_range_has_stereo(heap, first, count))
+            {
+                *probe_first = first;
+                *probe_count = count;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/* The bound compute shader's hash for the logs below, 0 without a compute PSO. */
+static vkd3d_shader_hash_t d3d12_command_list_stereo_compute_shader_hash(const struct d3d12_command_list *list)
+{
+    if (list->state && list->state->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+        return list->state->compute.code.meta.hash;
+    return 0;
+}
+
+/* VKD3D_STEREO_LOG_DISPATCH=N: the first N replayed dispatches name their shader, meta
+ * flags (class in bits 30-31) and every UAV range of the bound compute descriptor
+ * tables, one INFO line each, so a dispatch that slips through both tests can be
+ * listed for the quirk table (VKD3D_SHADER_QUIRKS, STEREO_MONO_DISPATCH keyed by the
+ * hash). Call only with the guards of classify_dispatch satisfied (heap, root
+ * signature with tables). */
+static void d3d12_command_list_stereo_log_replayed_dispatch(const struct d3d12_command_list *list,
+        const struct d3d12_root_signature *root_signature, const char *reason)
+{
+    const struct d3d12_descriptor_heap *heap = list->descriptor_heap.buffers.resource.heap;
+    struct vkd3d_stereo_device_state *stereo = &list->device->stereo;
+    const struct vkd3d_shader_resource_binding *binding;
+    const struct vkd3d_shader_descriptor_table *table;
+    unsigned int root_parameter_index, i;
+    uint64_t descriptor_table_mask;
+    uint32_t first, count, n;
+
+    if (!stereo->log_dispatch)
+        return;
+
+    n = vkd3d_atomic_uint32_increment(&stereo->log_dispatch_count, vkd3d_memory_order_relaxed);
+    if (n > stereo->log_dispatch)
+        return;
+
+    INFO("Stereo: replayed dispatch %u/%u: shader %016"PRIx64", meta flags %#x (dispatch class %u), "
+            "heap %p (%u stereo UAV slots), %s.\n",
+            n, stereo->log_dispatch, d3d12_command_list_stereo_compute_shader_hash(list), list->current_meta_flags,
+            vkd3d_shader_meta_stereo_dispatch(list->current_meta_flags),
+            heap, heap->stereo_uav_count, reason);
+
+    descriptor_table_mask = root_signature->descriptor_table_mask;
+    while (descriptor_table_mask)
+    {
+        root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
+        table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
+
+        for (i = 0; i < table->binding_count; i++)
+        {
+            binding = &table->first_binding[i];
+            if (binding->type != VKD3D_SHADER_DESCRIPTOR_TYPE_UAV)
+                continue;
+
+            d3d12_command_list_stereo_uav_range_slots(list, root_parameter_index, binding, &first, &count);
+            INFO("Stereo:   root parameter %u, u%u space %u: slots [%u, +%u)%s%s.\n",
+                    root_parameter_index, binding->register_index, binding->register_space, first, count,
+                    count == UINT32_MAX ? " (unbounded)" : "",
+                    heap->stereo_uav_bitmap && vkd3d_stereo_heap_uav_range_has_stereo(heap, first, count) ?
+                            ", holds a stereo texture UAV" : "");
+        }
+    }
+}
+
+static enum d3d12_command_list_stereo_replay_kind d3d12_command_list_stereo_classify_dispatch(
+        struct d3d12_command_list *list)
+{
+    const struct d3d12_root_signature *root_signature = list->compute_bindings.root_signature;
+    static bool logged_replayed, logged_skipped, logged_no_texture_uav;
+    enum vkd3d_shader_meta_stereo_dispatch dispatch_class;
+    uint32_t first, count;
+    const char *reason;
+
+    if (list->stereo.replaying)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    d3d12_command_list_stereo_stat(list, VKD3D_STEREO_STAT_DISPATCHES);
+
+    if (!list->device->stereo.enabled)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    /* Only the EXT_descriptor_heap and EXT_descriptor_buffer models lay out the
+     * shadow half, and legacy descriptor sets alias descriptor_heap.buffers. */
+    if (!d3d12_device_use_descriptor_heap(list->device) && !d3d12_device_uses_descriptor_buffers(list->device))
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    /* A dispatch reaches stereo descriptors through descriptor tables only. Root
+     * signatures without tables cannot; root UAVs are raw buffer VAs. */
+    if (!list->descriptor_heap.buffers.resource.heap || !root_signature || !root_signature->descriptor_table_count)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    /* VKD3D_STEREO_DISPATCH_REPLAY=none: bring-up switch, beats everything. */
+    if (list->device->stereo.dispatch_replay == VKD3D_STEREO_DISPATCH_REPLAY_NONE)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    /* The compile-time class, on the compute PSO's meta flags (SetPipelineState copies
+     * them here): the hash-keyed STEREO_MONO_DISPATCH / STEREO_STEREO_DISPATCH quirks of
+     * VKD3D_SHADER_QUIRKS, else the UAV kinds the shader declares (dxil.c). */
+    dispatch_class = vkd3d_shader_meta_stereo_dispatch(list->current_meta_flags);
+
+    /* Escape hatch for mono dispatches whose atomics or counters must not run twice. */
+    if (dispatch_class == VKD3D_SHADER_META_STEREO_DISPATCH_MONO)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    if (list->device->stereo.dispatch_replay == VKD3D_STEREO_DISPATCH_REPLAY_ALL)
+    {
+        /* VKD3D_STEREO_DISPATCH_REPLAY=all: the M4a behaviour, every dispatch that can
+         * reach the heap. */
+        reason = "VKD3D_STEREO_DISPATCH_REPLAY=all";
+    }
+    else if (dispatch_class == VKD3D_SHADER_META_STEREO_DISPATCH_STEREO)
+    {
+        /* The opposite hatch, for a shader both tests get wrong. */
+        reason = "STEREO_STEREO_DISPATCH quirk";
+    }
+    else if (dispatch_class == VKD3D_SHADER_META_STEREO_DISPATCH_NO_TEXTURE_UAV)
+    {
+        /* Test 1: nothing this shader can write is ever twinned. Decided before any
+         * slot check, which unbounded tables would always fail. */
+        if (!logged_no_texture_uav)
+        {
+            INFO("Stereo: first dispatch run once: no texture UAV declared (shader %016"PRIx64", meta flags %#x).\n",
+                    d3d12_command_list_stereo_compute_shader_hash(list), list->current_meta_flags);
+            logged_no_texture_uav = true;
+        }
+        return VKD3D_STEREO_REPLAY_NONE;
+    }
+    else if (d3d12_command_list_stereo_dispatch_writes_stereo_uav(list, root_signature, &first, &count))
+    {
+        /* Test 2. */
+        if (!logged_replayed)
+        {
+            INFO("Stereo: first dispatch replayed per eye, UAV range slots [%u, +%u) of heap %p "
+                    "holds a stereo texture (%u = unbounded).\n",
+                    first, count, list->descriptor_heap.buffers.resource.heap, UINT32_MAX);
+            logged_replayed = true;
+        }
+        reason = "a bound UAV range holds a stereo texture";
+    }
+    else
+    {
+        if (!logged_skipped)
+        {
+            const struct d3d12_descriptor_heap *heap = list->descriptor_heap.buffers.resource.heap;
+
+            if (!heap->stereo_uav_bitmap || !heap->stereo_uav_count)
+            {
+                INFO("Stereo: first dispatch run once, heap %p holds no stereo texture UAV%s.\n",
+                        heap, heap->stereo_uav_bitmap ? "" : " (no bitmap)");
+            }
+            else if (count)
+            {
+                INFO("Stereo: first dispatch run once, no stereo texture UAV reachable "
+                        "(first UAV range slots [%u, +%u) of heap %p, %u stereo UAV slots in the heap).\n",
+                        first, count, heap, heap->stereo_uav_count);
+            }
+            else
+            {
+                INFO("Stereo: first dispatch run once, no UAV range in its descriptor tables "
+                        "(heap %p, %u stereo UAV slots in the heap).\n", heap, heap->stereo_uav_count);
+            }
+            logged_skipped = true;
+        }
+        return VKD3D_STEREO_REPLAY_NONE;
+    }
+
+    d3d12_command_list_stereo_log_replayed_dispatch(list, root_signature, reason);
+    d3d12_command_list_stereo_stat(list, VKD3D_STEREO_STAT_REPLAY_DISPATCH);
+    return VKD3D_STEREO_REPLAY_COMPUTE;
+}
+
+/* Runs body once per eye. Eye 0 renders with the views and heap half the
+ * application bound; eye 1 with their twins. Each eye pushes its own block.
+ * The render pass is ended around the attachment switch, the way an RT change
+ * does, and begin_render_pass re-derives the attachments from list->rtvs. */
+/* DispatchRays: the same rule as a compute dispatch minus the compile-time class (a state
+ * object has no single shader to classify). A ray generation shader writes its results
+ * through UAVs of the global root signature's descriptor tables, so it is replayed per eye
+ * when one of those ranges reaches a stereo-twinned texture; with option A the replay also
+ * binds this eye's view buffer, from which the ray generation shader builds its rays. */
+static enum d3d12_command_list_stereo_replay_kind d3d12_command_list_stereo_classify_rays(
+        struct d3d12_command_list *list, const D3D12_DISPATCH_RAYS_DESC *desc)
+{
+    const struct d3d12_root_signature *root_signature = list->compute_bindings.root_signature;
+    static uint32_t logged_rays;
+    enum d3d12_command_list_stereo_replay_kind kind;
+    uint32_t first = UINT32_MAX, count = 0;
+    const char *reason;
+
+    if (!list->device->stereo.enabled || list->stereo.replaying)
+        return VKD3D_STEREO_REPLAY_NONE;
+
+    kind = VKD3D_STEREO_REPLAY_NONE;
+    if (!d3d12_device_use_descriptor_heap(list->device) && !d3d12_device_uses_descriptor_buffers(list->device))
+        reason = "no shadow heap model";
+    else if (!list->descriptor_heap.buffers.resource.heap || !root_signature || !root_signature->descriptor_table_count)
+        reason = "no descriptor table";
+    else if (list->device->stereo.dispatch_replay == VKD3D_STEREO_DISPATCH_REPLAY_NONE)
+        reason = "VKD3D_STEREO_DISPATCH_REPLAY=none";
+    else if (list->device->stereo.dispatch_replay == VKD3D_STEREO_DISPATCH_REPLAY_ALL)
+    {
+        reason = "VKD3D_STEREO_DISPATCH_REPLAY=all";
+        kind = VKD3D_STEREO_REPLAY_COMPUTE;
+    }
+    else if (d3d12_command_list_stereo_dispatch_writes_stereo_uav(list, root_signature, &first, &count))
+    {
+        reason = "a bound UAV range holds a stereo texture";
+        kind = VKD3D_STEREO_REPLAY_COMPUTE;
+    }
+    else
+        reason = "no stereo texture UAV reachable";
+
+    /* VKD3D_STEREO_LOG_DISPATCH also covers the first N DispatchRays (at least 8). */
+    if (vkd3d_atomic_uint32_increment(&logged_rays, vkd3d_memory_order_relaxed) <=
+            max(8u, list->device->stereo.log_dispatch))
+    {
+        INFO("Stereo: DispatchRays %u x %u x %u %s: %s (UAV range [%u, +%u), view buffer %s).\n",
+                desc->Width, desc->Height, desc->Depth,
+                kind == VKD3D_STEREO_REPLAY_NONE ? "runs once" : "replayed per eye", reason, first, count,
+                list->stereo.viewcb_mask[1] & list->compute_bindings.root_descriptor_active_mask ? "bound" : "none");
+    }
+
+    return kind;
+}
+
+static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *list,
+        struct vkd3d_pipeline_bindings *bindings, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS gpu_address);
+
+/* Option A (stereo_viewcb.h): CPU pointer to the root CBV at va, or NULL when va is not in a
+ * CPU-mapped allocation (default heap, sparse). *available is what can be read from va: the
+ * rest of the allocation. A root CBV has no size of its own (the shader's cbuffer declaration
+ * bounds it), so this is the bound the profile match works with. */
+static const void *d3d12_command_list_stereo_viewcb_cpu_ptr(struct d3d12_command_list *list,
+        D3D12_GPU_VIRTUAL_ADDRESS va, size_t *available)
+{
+    const struct vkd3d_memory_allocation *allocation;
+    const struct vkd3d_unique_resource *resource;
+
+    if (!(resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, va)))
+        return NULL;
+    if (!resource->stereo_is_allocation)
+        return NULL;
+
+    allocation = CONTAINING_RECORD(resource, struct vkd3d_memory_allocation, resource);
+    if (!allocation->cpu_address)
+        return NULL;
+    if (va < resource->va || va - resource->va >= resource->size)
+        return NULL;
+
+    *available = resource->size - (va - resource->va);
+    return void_ptr_offset(allocation->cpu_address, va - resource->va);
+}
+
+/* Root CBV bind hook: remembers where a CPU-mapped root CBV points. Matching waits for the
+ * draw or dispatch, when the pipeline that reads it, and so its declared size, is known. */
+static void d3d12_command_list_stereo_viewcb_bind(struct d3d12_command_list *list,
+        unsigned int bind_point, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS va)
+{
+    struct d3d12_command_list_stereo_viewcb_slot *slot;
+    const void *src;
+    size_t available;
+
+    if (!list->device->stereo.enabled || !list->device->stereo.viewcb || index >= 64)
+        return;
+
+    list->stereo.viewcb_mask[bind_point] &= ~(1ull << index);
+    list->stereo.viewcb_active_mask[bind_point] &= ~(1ull << index);
+    list->stereo.viewcb_shear_mask[bind_point] &= ~(1ull << index);
+    if (!va || !(src = d3d12_command_list_stereo_viewcb_cpu_ptr(list, va, &available)))
+        return;
+
+    slot = &list->stereo.viewcb_slots[bind_point][index];
+    slot->app_va = va;
+    slot->cpu = src;
+    slot->available = available;
+    slot->window = 0;
+    slot->probed = false;
+    list->stereo.viewcb_mask[bind_point] |= 1ull << index;
+}
+
+/* Matches and patches one window of a root CBV, through the per-list (VA, window, exact)
+ * cache (exact: the window is a declared size, so fixed profiles need that exact size). A
+ * "not a view buffer" verdict holds until a camera is recorded, since camera-dependent
+ * profiles can match later. Upload memory is write-combined and the scan walks the window
+ * several times, so the window is read once into a cached copy. */
+static void d3d12_command_list_stereo_viewcb_resolve_slot(struct d3d12_command_list *list,
+        struct d3d12_command_list_stereo_viewcb_slot *slot, unsigned int bind_point, unsigned int index,
+        uint32_t window, uint32_t declared)
+{
+    static uint32_t logged_patch[8], logged_resolve, logged_alloc;
+    struct d3d12_command_list_stereo_viewcb_cache_entry *entry;
+    uint32_t size, stride, copy_size, generation, n;
+    bool exact = declared != VKD3D_STEREO_VIEWCB_DECLARED_UNKNOWN;
+    struct vkd3d_scratch_allocation alloc;
+    unsigned int i, eye;
+    uint8_t *staging;
+    int32_t profile;
+    float sep_l, sep_r, sep_y;
+
+    slot->window = window;
+    slot->exact = exact;
+    slot->patched = false;
+    slot->shear = false;
+
+    generation = vkd3d_stereo_viewcb_camera_generation();
+    for (i = 0; i < ARRAY_SIZE(list->stereo.viewcb_cache); i++)
+    {
+        entry = &list->stereo.viewcb_cache[i];
+        if (entry->app_va != slot->app_va || entry->window != window || entry->exact != exact)
+            continue;
+        if (!entry->patched && entry->generation != generation)
+            continue;
+
+        slot->patched = entry->patched;
+        slot->shear = entry->shear;
+        slot->eye_va[0] = entry->eye_va[0];
+        slot->eye_va[1] = entry->eye_va[1];
+        slot->generation = generation;
+        return;
+    }
+
+    if (!list->stereo_viewcb_staging && !(list->stereo_viewcb_staging = vkd3d_malloc(VKD3D_STEREO_VIEWCB_WINDOW_MAX)))
+        return;
+    staging = list->stereo_viewcb_staging;
+    memcpy(staging, slot->cpu, window);
+
+    profile = vkd3d_stereo_viewcb_match(staging, window, exact);
+
+    /* A declaration can be trimmed to the last member the shader reads (an engine view
+     * buffer declares far less than its full size in most shaders): retry the fixed
+     * layouts against the readable bytes, at least the declared size. The match and patch
+     * then cover the whole fixed layout. */
+    if (profile < 0 && exact && slot->available > window
+            && (profile = vkd3d_stereo_viewcb_match_fixed(slot->cpu, slot->available, declared, staging)) >= 0)
+        window = vkd3d_stereo_viewcb_patch_size(profile, window);
+
+    /* Last, once no view buffer layout matched: Unreal's screen-space matrices (the shadow
+     * projection's ScreenToShadowMatrix) in any buffer (match_fixed only ever copies the same
+     * application bytes into staging, so its first window bytes still hold the window). */
+    if (profile < 0 && vkd3d_stereo_viewcb_screen_enabled())
+        profile = vkd3d_stereo_viewcb_match_screen(staging, window);
+    slot->generation = vkd3d_stereo_viewcb_camera_generation();
+
+    /* Bring-up: the first root CBVs a replayed draw or dispatch reads, matched or not. */
+    if (logged_resolve < 16 && vkd3d_atomic_uint32_increment(&logged_resolve, vkd3d_memory_order_relaxed) <= 16)
+    {
+        INFO("Stereo: option A, %s root CBV %u at %#"PRIx64" (%"PRIu64" bytes readable, %s %u, window %u) is %s.\n",
+                bind_point ? "compute" : "graphics", index, slot->app_va, (uint64_t)slot->available,
+                declared == VKD3D_STEREO_VIEWCB_DECLARED_UNKNOWN ? "declared unknown," : "declared",
+                declared == VKD3D_STEREO_VIEWCB_DECLARED_UNKNOWN ? 0u : declared, window,
+                vkd3d_stereo_viewcb_profile_name(profile));
+    }
+
+    if (profile >= 0)
+    {
+        /* The copies replace the whole root CBV for this draw. A fixed profile may end before
+         * the window; the application's bytes behind it are copied up to the CBV placement
+         * alignment (bounded by the window). The scan profile's copy is the window itself. */
+        size = vkd3d_stereo_viewcb_patch_size(profile, window);
+        stride = align(size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+        copy_size = window < stride ? window : stride;
+
+        /* Larger than a scratch block would get a dedicated allocation per bind: leave it. */
+        if (2 * (VkDeviceSize)stride > list->device->scratch_pools[VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD].block_size ||
+                !d3d12_command_allocator_allocate_scratch_memory(list->allocator,
+                VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD, 2 * stride,
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, ~0u, &alloc) || !alloc.host_ptr)
+        {
+            if (!logged_alloc && vkd3d_atomic_uint32_increment(&logged_alloc, vkd3d_memory_order_relaxed) == 1)
+                ERR("Stereo: option A, cannot allocate per-eye view buffers (%s, 2 x %u bytes); left unpatched.\n",
+                        vkd3d_stereo_viewcb_profile_name(profile), stride);
+            return;
+        }
+
+        sep_l = list->device->stereo.sep_l;
+        sep_r = list->device->stereo.sep_r;
+        sep_y = list->device->stereo.sep_y;
+        for (eye = 0; eye < 2; eye++)
+        {
+            vkd3d_stereo_viewcb_patch(profile, staging, size, eye ? sep_r : sep_l, sep_y,
+                    eye ? list->device->stereo.prev_sep_r : list->device->stereo.prev_sep_l,
+                    list->device->stereo.prev_sep_y, list->device->stereo.conv_live,
+                    list->device->stereo.prev_conv, void_ptr_offset(alloc.host_ptr, eye * stride));
+            if (copy_size > size)
+                memcpy(void_ptr_offset(alloc.host_ptr, eye * stride + size), staging + size, copy_size - size);
+        }
+
+        slot->patched = true;
+        slot->shear = vkd3d_stereo_viewcb_profile_shears(profile);
+        slot->eye_va[0] = alloc.va;
+        slot->eye_va[1] = alloc.va + stride;
+
+        /* First patch of each profile, then a running count every 4096 patches. */
+        n = vkd3d_atomic_uint32_increment(&logged_patch[min((uint32_t)profile, (uint32_t)ARRAY_SIZE(logged_patch) - 1u)],
+                vkd3d_memory_order_relaxed);
+        if (n == 1 || !(n & 4095u))
+            INFO("Stereo: option A, view buffer patched (%s, %u bytes, #%u, root CBV %u, %s, sep %f / %f, sep_y %f, conv %f).\n",
+                    vkd3d_stereo_viewcb_profile_name(profile), size, n, index,
+                    bind_point ? "compute" : "graphics", sep_l, sep_r, sep_y, list->device->stereo.conv_live);
+    }
+
+    entry = &list->stereo.viewcb_cache[list->stereo.viewcb_cache_next++ % ARRAY_SIZE(list->stereo.viewcb_cache)];
+    entry->app_va = slot->app_va;
+    entry->window = slot->window;
+    entry->exact = exact;
+    entry->generation = slot->generation;
+    entry->patched = slot->patched;
+    entry->shear = slot->shear;
+    entry->eye_va[0] = slot->eye_va[0];
+    entry->eye_va[1] = slot->eye_va[1];
+}
+
+/* A root CBV no stage of the pipeline declares is not matched, so a camera it holds is not
+ * recorded where binding alone used to record it. Says so once per process, from a bounded
+ * number of probes. */
+static void d3d12_command_list_stereo_viewcb_probe_undeclared(struct d3d12_command_list *list,
+        struct d3d12_command_list_stereo_viewcb_slot *slot, unsigned int bind_point, unsigned int index)
+{
+    static uint32_t probes, logged;
+    uint32_t window;
+
+    if (slot->probed || vkd3d_atomic_uint32_load_explicit(&logged, vkd3d_memory_order_relaxed) ||
+            vkd3d_atomic_uint32_increment(&probes, vkd3d_memory_order_relaxed) > 256)
+        return;
+    slot->probed = true;
+
+    window = vkd3d_stereo_viewcb_window(slot->available, VKD3D_STEREO_VIEWCB_DECLARED_UNKNOWN);
+    if (!list->stereo_viewcb_staging && !(list->stereo_viewcb_staging = vkd3d_malloc(VKD3D_STEREO_VIEWCB_WINDOW_MAX)))
+        return;
+    memcpy(list->stereo_viewcb_staging, slot->cpu, window);
+
+    if (vkd3d_stereo_viewcb_scan_finds_camera(list->stereo_viewcb_staging, window) &&
+            vkd3d_atomic_uint32_increment(&logged, vkd3d_memory_order_relaxed) == 1)
+    {
+        INFO("Stereo: option A, %s root CBV %u at %#"PRIx64" holds a camera the value scan would record, "
+                "but no stage of the bound pipeline declares it: not recorded.\n",
+                bind_point ? "compute" : "graphics", index, slot->app_va);
+    }
+}
+
+/* Draw / dispatch time: windows every root CBV of this bind point that the bound pipeline
+ * reads to its declared size, and decides which get per-eye copies. DispatchRays has no
+ * per-root-parameter declaration yet and keeps the readable bytes as the bound. */
+static void d3d12_command_list_stereo_viewcb_resolve(struct d3d12_command_list *list, unsigned int bind_point)
+{
+    struct vkd3d_pipeline_bindings *bindings = bind_point ? &list->compute_bindings : &list->graphics_bindings;
+    uint64_t mask = list->stereo.viewcb_mask[bind_point] & bindings->root_descriptor_active_mask;
+    struct d3d12_command_list_stereo_viewcb_slot *slot;
+    const struct d3d12_pipeline_state *state = NULL;
+    uint64_t active = 0, shear = 0, all = mask;
+    uint32_t declared, window, generation;
+    unsigned int index, pass = 0;
+
+    if (bind_point ? d3d12_pipeline_state_is_compute(list->state) : d3d12_pipeline_state_is_graphics(list->state))
+        state = list->state;
+
+    generation = vkd3d_stereo_viewcb_camera_generation();
+
+retry:
+    while (mask)
+    {
+        index = vkd3d_bitmask_iter64(&mask);
+        slot = &list->stereo.viewcb_slots[bind_point][index];
+
+        declared = state && state->stereo_cbv_sizes_known
+                ? state->stereo_root_cbv_size[index] : VKD3D_STEREO_VIEWCB_DECLARED_UNKNOWN;
+        if (!(window = vkd3d_stereo_viewcb_window(slot->available, declared)))
+        {
+            if (!declared)
+                d3d12_command_list_stereo_viewcb_probe_undeclared(list, slot, bind_point, index);
+            continue;
+        }
+
+        if (slot->window != window || slot->exact != (declared != VKD3D_STEREO_VIEWCB_DECLARED_UNKNOWN) || (!slot->patched && slot->generation != vkd3d_stereo_viewcb_camera_generation()))
+            d3d12_command_list_stereo_viewcb_resolve_slot(list, slot, bind_point, index, window, declared);
+
+        if (slot->patched)
+        {
+            active |= 1ull << index;
+            if (slot->shear)
+                shear |= 1ull << index;
+        }
+    }
+
+    /* A view buffer matched later in this draw recorded a camera or a screen-space view that an
+     * earlier root CBV (Unreal's $Globals sits before the view buffer) depends on: one more
+     * pass, which re-resolves only the slots left unpatched under the old generation. */
+    if (!pass++ && vkd3d_stereo_viewcb_camera_generation() != generation)
+    {
+        mask = all;
+        active = shear = 0;
+        goto retry;
+    }
+
+    list->stereo.viewcb_active_mask[bind_point] = active;
+    list->stereo.viewcb_shear_mask[bind_point] = shear;
+}
+
+/* Binds this eye's view buffers (eye 0/1), or the application's (eye ~0u), for the root CBVs
+ * the last resolve gave copies. Returns whether any of them shears clip space: that copy
+ * already carries the shift, so the generic vertex shift must stay off. Origin-only copies
+ * are swapped in all the same but leave the shift on. */
+static bool d3d12_command_list_stereo_viewcb_set_eye(struct d3d12_command_list *list,
+        unsigned int bind_point, unsigned int eye)
+{
+    struct vkd3d_pipeline_bindings *bindings = bind_point ? &list->compute_bindings : &list->graphics_bindings;
+    uint64_t mask = list->stereo.viewcb_active_mask[bind_point] & bindings->root_descriptor_active_mask;
+    const struct d3d12_command_list_stereo_viewcb_slot *slot;
+    unsigned int index;
+
+    if (!bindings->root_signature)
+        return false;
+
+    while (mask)
+    {
+        index = vkd3d_bitmask_iter64(&mask);
+        slot = &list->stereo.viewcb_slots[bind_point][index];
+        d3d12_command_list_set_root_descriptor(list, bindings, index, eye < 2 ? slot->eye_va[eye] : slot->app_va);
+    }
+
+    return !!(list->stereo.viewcb_active_mask[bind_point] & list->stereo.viewcb_shear_mask[bind_point] &
+            bindings->root_descriptor_active_mask);
+}
+
+static void d3d12_command_list_stereo_replay(struct d3d12_command_list *list,
+        enum d3d12_command_list_stereo_replay_kind kind,
+        d3d12_command_list_stereo_body_fn body, void *ctx)
+{
+    struct d3d12_rtv_desc saved_rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    bool graphics = kind != VKD3D_STEREO_REPLAY_COMPUTE;
+    static bool logged_geometry, logged_dispatch;
+    struct d3d12_rtv_desc saved_dsv;
+    unsigned int eye, i;
+    float sep_l, sep_r, sep_y;
+    uint32_t flags;
+    bool viewcb;
+
+    if (kind == VKD3D_STEREO_REPLAY_GEOMETRY && !logged_geometry)
+    {
+        INFO("Stereo: first geometry replay, %u x %u, sep %f / %f, sep_y %f, conv %f.\n",
+                list->fb_width, list->fb_height, list->device->stereo.sep_l, list->device->stereo.sep_r,
+                list->device->stereo.sep_y, list->device->stereo.conv_live);
+        logged_geometry = true;
+    }
+    else if (kind == VKD3D_STEREO_REPLAY_COMPUTE && !logged_dispatch)
+    {
+        INFO("Stereo: first dispatch replay, heap %p.\n", list->descriptor_heap.buffers.resource.heap);
+        logged_dispatch = true;
+    }
+
+    /* This eye's x shift goes in sep_l and the y shift of both eyes in sep_r (VERTICAL). */
+    sep_l = list->device->stereo.sep_l;
+    sep_r = list->device->stereo.sep_r;
+    sep_y = list->device->stereo.sep_y;
+    /* Screen-space and compute replays keep the shift off; the eye bit is set either way. */
+    flags = kind == VKD3D_STEREO_REPLAY_GEOMETRY ? VKD3D_SHADER_STEREO_PUSH_FLAG_APPLY : 0;
+
+    memcpy(saved_rtvs, list->rtvs, sizeof(saved_rtvs));
+    saved_dsv = list->dsv;
+
+    list->stereo.replaying = true;
+
+    if (list->device->stereo.viewcb)
+        d3d12_command_list_stereo_viewcb_resolve(list, graphics ? 0 : 1);
+
+    for (eye = 0; eye < 2; eye++)
+    {
+        if (graphics && eye && !list->device->stereo.probe_samepass)
+        {
+            d3d12_command_list_end_current_render_pass(list, false);
+
+            /* Only attachments with a twin switch; a mono attachment stays bound in both passes. */
+            for (i = 0; i < ARRAY_SIZE(saved_rtvs) && !list->device->stereo.probe_noswitch; i++)
+                if (saved_rtvs[i].view && saved_rtvs[i].view->stereo_twin)
+                    list->rtvs[i].view = saved_rtvs[i].view->stereo_twin;
+
+            if (saved_dsv.view && saved_dsv.view->stereo_twin && !list->device->stereo.probe_noswitch)
+                list->dsv.view = saved_dsv.view->stereo_twin;
+        }
+
+        /* Heap base + eye * stereo_half; invalidates root parameters so the
+         * body's descriptor update rebinds the heap and re-pushes the offsets. */
+        d3d12_command_list_stereo_set_heap_eye(list, eye);
+
+        /* Option A: a shearing view buffer already carries the shift, so a geometry replay
+         * that reads one drops the generic vertex shift instead of applying it twice. */
+        viewcb = d3d12_command_list_stereo_viewcb_set_eye(list, graphics ? 0 : 1, eye);
+
+        d3d12_command_list_stereo_set_push_words(list, eye ? sep_r : sep_l, sep_y,
+                (viewcb ? 0 : flags) | VKD3D_SHADER_STEREO_PUSH_FLAG_VERTICAL |
+                (eye ? VKD3D_SHADER_STEREO_PUSH_FLAG_RIGHT_EYE : 0));
+
+        body(list, ctx);
+    }
+
+    if (graphics && !list->device->stereo.probe_samepass)
+    {
+        d3d12_command_list_end_current_render_pass(list, false);
+        memcpy(list->rtvs, saved_rtvs, sizeof(saved_rtvs));
+        list->dsv = saved_dsv;
+    }
+
+    d3d12_command_list_stereo_viewcb_set_eye(list, graphics ? 0 : 1, ~0u);
+    d3d12_command_list_stereo_set_heap_eye(list, 0);
+    d3d12_command_list_stereo_set_push_words(list, 0.0f, 0.0f, 0);
+    list->stereo.replaying = false;
+}
+
+static void d3d12_command_list_stereo_run_draw_once(struct d3d12_command_list *list,
+        d3d12_command_list_stereo_body_fn body, void *ctx)
+{
+    enum d3d12_command_list_stereo_replay_kind kind = d3d12_command_list_stereo_classify_draw(list);
+
+    if (kind == VKD3D_STEREO_REPLAY_NONE)
+        body(list, ctx);
+    else
+        d3d12_command_list_stereo_replay(list, kind, body, ctx);
+}
+
+/* VKD3D_SBS_UI_SPLIT: the game draws its own side-by-side pair into the back buffer.
+ * A back buffer draw whose single viewport crosses the centre line is 2D content drawn
+ * once over both eyes: draw it once per half, squeezed to the half, the two copies
+ * sbs_ui_shift pixels apart, then put the application's viewport and scissor back.
+ * Returns false when the draw is not such a draw and has to be recorded as usual. */
+static bool d3d12_command_list_sbs_ui_draw(struct d3d12_command_list *list,
+        d3d12_command_list_stereo_body_fn body, void *ctx)
+{
+    struct vkd3d_dynamic_state *dyn_state = &list->dynamic_state;
+    const struct d3d12_resource *target = list->rtvs[0].resource;
+    float half, shift, base, off, left, right;
+    VkViewport app_viewport;
+    VkRect2D app_scissor;
+    unsigned int eye;
+
+    if (!target || !(target->flags & VKD3D_RESOURCE_SWAPCHAIN_BUFFER))
+        return false;
+
+    if (dyn_state->viewport_count != 1 || list->stereo.replaying)
+        return false;
+
+    /* An opaque draw over both halves is taken to be a copy of the screen (the engine's
+     * final blit of its side-by-side scene, a blurred backdrop behind a menu): it holds both
+     * eyes already and stays one draw. 2D content on top of it is blended. D3D11 tells a
+     * screen copy by the texture in pixel shader slot 0; here the bindings sit in descriptor
+     * tables, so the blend state stands in for it. */
+    if (!list->state || !list->state->graphics.blend_attachments[0].blendEnable)
+        return false;
+
+    app_viewport = dyn_state->viewports[0];
+    app_scissor = dyn_state->scissors[0];
+    half = 0.5f * (float)target->desc.Width;
+
+    if (!(app_viewport.x < half - 1.0f && app_viewport.x + app_viewport.width > half + 1.0f))
+        return false;
+
+    shift = 0.5f * list->device->stereo.sbs_ui_shift;
+
+    for (eye = 0; eye < 2; eye++)
+    {
+        base = eye ? half : 0.0f;
+        off = base + (eye ? shift : -shift) * 0.5f;
+
+        dyn_state->viewports[0].x = app_viewport.x * 0.5f + off;
+        dyn_state->viewports[0].width = app_viewport.width * 0.5f;
+
+        /* The copy for one eye never leaves its half. */
+        left = floorf((float)app_scissor.offset.x * 0.5f + off);
+        right = ceilf(((float)app_scissor.offset.x + (float)app_scissor.extent.width) * 0.5f + off);
+        left = min(max(left, base), base + half);
+        right = min(max(right, left), base + half);
+
+        dyn_state->scissors[0].offset.x = (int32_t)left;
+        dyn_state->scissors[0].extent.width = (uint32_t)((int32_t)right - (int32_t)left);
+
+        /* The body's render pass begin re-emits both from dyn_state. */
+        dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR;
+        d3d12_command_list_stereo_run_draw_once(list, body, ctx);
+    }
+
+    dyn_state->viewports[0] = app_viewport;
+    dyn_state->scissors[0] = app_scissor;
+    dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR;
+    return true;
+}
+
+static void d3d12_command_list_stereo_run_draw(struct d3d12_command_list *list,
+        d3d12_command_list_stereo_body_fn body, void *ctx)
+{
+    if (list->device->stereo.sbs_ui_split && d3d12_command_list_sbs_ui_draw(list, body, ctx))
+        return;
+
+    d3d12_command_list_stereo_run_draw_once(list, body, ctx);
+}
+
+static void d3d12_command_list_stereo_run_dispatch(struct d3d12_command_list *list,
+        d3d12_command_list_stereo_body_fn body, void *ctx)
+{
+    enum d3d12_command_list_stereo_replay_kind kind = d3d12_command_list_stereo_classify_dispatch(list);
+
+    if (kind == VKD3D_STEREO_REPLAY_NONE)
+        body(list, ctx);
+    else
+        d3d12_command_list_stereo_replay(list, kind, body, ctx);
 }
 
 static void d3d12_command_list_check_index_buffer_strip_cut_value(struct d3d12_command_list *list)
@@ -9089,32 +10162,19 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
     return true;
 }
 
-static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
-        UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location,
-        UINT start_instance_location)
+struct d3d12_command_list_draw_instanced_args
 {
-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    UINT vertex_count_per_instance;
+    UINT instance_count;
+    UINT start_vertex_location;
+    UINT start_instance_location;
     struct vkd3d_scratch_allocation scratch;
+};
 
-    TRACE("iface %p, vertex_count_per_instance %u, instance_count %u, "
-            "start_vertex_location %u, start_instance_location %u.\n",
-            iface, vertex_count_per_instance, instance_count,
-            start_vertex_location, start_instance_location);
-
-    d3d12_command_list_flush_dgc_batch(list);
-
-    if (list->predication.fallback_enabled)
-    {
-        union vkd3d_predicate_command_direct_args args;
-        args.draw.vertexCount = vertex_count_per_instance;
-        args.draw.instanceCount = instance_count;
-        args.draw.firstVertex = start_vertex_location;
-        args.draw.firstInstance = start_instance_location;
-
-        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DRAW, 0, &args, &scratch))
-            return;
-    }
+static void d3d12_command_list_draw_instanced_body(struct d3d12_command_list *list, void *ctx)
+{
+    const struct d3d12_command_list_draw_instanced_args *args = ctx;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
 
     if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
     {
@@ -9124,17 +10184,54 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
-    if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, vertex_count_per_instance,
-                instance_count, start_vertex_location, start_instance_location));
-    else
-        VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+    d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_GRAPHICS);
 
-    VKD3D_BREADCRUMB_AUX32(vertex_count_per_instance);
-    VKD3D_BREADCRUMB_AUX32(instance_count);
-    VKD3D_BREADCRUMB_AUX32(start_vertex_location);
-    VKD3D_BREADCRUMB_AUX32(start_instance_location);
+    if (!list->predication.fallback_enabled)
+        VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, args->vertex_count_per_instance,
+                args->instance_count, args->start_vertex_location, args->start_instance_location));
+    else
+        VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, args->scratch.buffer, args->scratch.offset, 1, 0));
+
+    VKD3D_BREADCRUMB_AUX32(args->vertex_count_per_instance);
+    VKD3D_BREADCRUMB_AUX32(args->instance_count);
+    VKD3D_BREADCRUMB_AUX32(args->start_vertex_location);
+    VKD3D_BREADCRUMB_AUX32(args->start_instance_location);
     VKD3D_BREADCRUMB_COMMAND(DRAW);
+}
+
+static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
+        UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location,
+        UINT start_instance_location)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    struct d3d12_command_list_draw_instanced_args args;
+
+    TRACE("iface %p, vertex_count_per_instance %u, instance_count %u, "
+            "start_vertex_location %u, start_instance_location %u.\n",
+            iface, vertex_count_per_instance, instance_count,
+            start_vertex_location, start_instance_location);
+
+    d3d12_command_list_flush_dgc_batch(list);
+
+    args.vertex_count_per_instance = vertex_count_per_instance;
+    args.instance_count = instance_count;
+    args.start_vertex_location = start_vertex_location;
+    args.start_instance_location = start_instance_location;
+
+    if (list->predication.fallback_enabled)
+    {
+        union vkd3d_predicate_command_direct_args pred_args;
+        pred_args.draw.vertexCount = vertex_count_per_instance;
+        pred_args.draw.instanceCount = instance_count;
+        pred_args.draw.firstVertex = start_vertex_location;
+        pred_args.draw.firstInstance = start_instance_location;
+
+        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DRAW, 0,
+                &pred_args, &args.scratch))
+            return;
+    }
+
+    d3d12_command_list_stereo_run_draw(list, d3d12_command_list_draw_instanced_body, &args);
 }
 
 static bool d3d12_command_list_update_index_buffer(struct d3d12_command_list *list)
@@ -9158,36 +10255,20 @@ static bool d3d12_command_list_update_index_buffer(struct d3d12_command_list *li
     return true;
 }
 
-static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_command_list_iface *iface,
-        UINT index_count_per_instance, UINT instance_count, UINT start_vertex_location,
-        INT base_vertex_location, UINT start_instance_location)
+struct d3d12_command_list_draw_indexed_instanced_args
 {
-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    UINT index_count_per_instance;
+    UINT instance_count;
+    UINT start_vertex_location;
+    INT base_vertex_location;
+    UINT start_instance_location;
     struct vkd3d_scratch_allocation scratch;
+};
 
-    TRACE("iface %p, index_count_per_instance %u, instance_count %u, start_vertex_location %u, "
-            "base_vertex_location %d, start_instance_location %u.\n",
-            iface, index_count_per_instance, instance_count, start_vertex_location,
-            base_vertex_location, start_instance_location);
-
-    d3d12_command_list_flush_dgc_batch(list);
-
-    if (!d3d12_command_list_update_index_buffer(list))
-        return;
-
-    if (list->predication.fallback_enabled)
-    {
-        union vkd3d_predicate_command_direct_args args;
-        args.draw_indexed.indexCount = index_count_per_instance;
-        args.draw_indexed.instanceCount = instance_count;
-        args.draw_indexed.firstIndex = start_vertex_location;
-        args.draw_indexed.vertexOffset = base_vertex_location;
-        args.draw_indexed.firstInstance = start_instance_location;
-
-        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DRAW_INDEXED, 0, &args, &scratch))
-            return;
-    }
+static void d3d12_command_list_draw_indexed_instanced_body(struct d3d12_command_list *list, void *ctx)
+{
+    const struct d3d12_command_list_draw_indexed_instanced_args *args = ctx;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
 
     if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
     {
@@ -9199,18 +10280,61 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
 
     d3d12_command_list_check_index_buffer_strip_cut_value(list);
 
-    if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDrawIndexed(list->cmd.vk_command_buffer, index_count_per_instance,
-                instance_count, start_vertex_location, base_vertex_location, start_instance_location));
-    else
-        VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+    d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_GRAPHICS);
 
-    VKD3D_BREADCRUMB_AUX32(index_count_per_instance);
-    VKD3D_BREADCRUMB_AUX32(instance_count);
-    VKD3D_BREADCRUMB_AUX32(start_vertex_location);
-    VKD3D_BREADCRUMB_AUX32(base_vertex_location);
-    VKD3D_BREADCRUMB_AUX32(start_instance_location);
+    if (!list->predication.fallback_enabled)
+        VK_CALL(vkCmdDrawIndexed(list->cmd.vk_command_buffer, args->index_count_per_instance,
+                args->instance_count, args->start_vertex_location, args->base_vertex_location,
+                args->start_instance_location));
+    else
+        VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, args->scratch.buffer, args->scratch.offset, 1, 0));
+
+    VKD3D_BREADCRUMB_AUX32(args->index_count_per_instance);
+    VKD3D_BREADCRUMB_AUX32(args->instance_count);
+    VKD3D_BREADCRUMB_AUX32(args->start_vertex_location);
+    VKD3D_BREADCRUMB_AUX32(args->base_vertex_location);
+    VKD3D_BREADCRUMB_AUX32(args->start_instance_location);
     VKD3D_BREADCRUMB_COMMAND(DRAW_INDEXED);
+}
+
+static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_command_list_iface *iface,
+        UINT index_count_per_instance, UINT instance_count, UINT start_vertex_location,
+        INT base_vertex_location, UINT start_instance_location)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    struct d3d12_command_list_draw_indexed_instanced_args args;
+
+    TRACE("iface %p, index_count_per_instance %u, instance_count %u, start_vertex_location %u, "
+            "base_vertex_location %d, start_instance_location %u.\n",
+            iface, index_count_per_instance, instance_count, start_vertex_location,
+            base_vertex_location, start_instance_location);
+
+    d3d12_command_list_flush_dgc_batch(list);
+
+    if (!d3d12_command_list_update_index_buffer(list))
+        return;
+
+    args.index_count_per_instance = index_count_per_instance;
+    args.instance_count = instance_count;
+    args.start_vertex_location = start_vertex_location;
+    args.base_vertex_location = base_vertex_location;
+    args.start_instance_location = start_instance_location;
+
+    if (list->predication.fallback_enabled)
+    {
+        union vkd3d_predicate_command_direct_args pred_args;
+        pred_args.draw_indexed.indexCount = index_count_per_instance;
+        pred_args.draw_indexed.instanceCount = instance_count;
+        pred_args.draw_indexed.firstIndex = start_vertex_location;
+        pred_args.draw_indexed.vertexOffset = base_vertex_location;
+        pred_args.draw_indexed.firstInstance = start_instance_location;
+
+        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DRAW_INDEXED, 0,
+                &pred_args, &args.scratch))
+            return;
+    }
+
+    d3d12_command_list_stereo_run_draw(list, d3d12_command_list_draw_indexed_instanced_body, &args);
 }
 
 static void d3d12_command_list_check_pre_compute_barrier(
@@ -9331,12 +10455,47 @@ static void d3d12_command_list_check_compute_barrier(struct d3d12_command_list *
             list->device, list->cmd.vk_command_buffer);
 }
 
+struct d3d12_command_list_dispatch_args
+{
+    UINT x;
+    UINT y;
+    UINT z;
+    struct vkd3d_scratch_allocation scratch;
+};
+
+static void d3d12_command_list_dispatch_body(struct d3d12_command_list *list, void *ctx)
+{
+    const struct d3d12_command_list_dispatch_args *args = ctx;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    if (!d3d12_command_list_update_compute_state(list))
+    {
+        WARN("Failed to update compute state, ignoring dispatch.\n");
+        return;
+    }
+
+    list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+
+    d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_COMPUTE);
+
+    if (!list->predication.fallback_enabled)
+        VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, args->x, args->y, args->z));
+    else
+        VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, args->scratch.buffer, args->scratch.offset));
+
+    VKD3D_BREADCRUMB_AUX32(args->x);
+    VKD3D_BREADCRUMB_AUX32(args->y);
+    VKD3D_BREADCRUMB_AUX32(args->z);
+    VKD3D_BREADCRUMB_COMMAND(DISPATCH);
+
+    d3d12_command_list_check_compute_barrier(list);
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_iface *iface,
         UINT x, UINT y, UINT z)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    struct vkd3d_scratch_allocation scratch;
+    struct d3d12_command_list_dispatch_args args;
     const VkPhysicalDeviceLimits *limits;
 
     TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
@@ -9368,38 +10527,25 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
         }
     }
 
+    args.x = x;
+    args.y = y;
+    args.z = z;
+
     if (list->predication.fallback_enabled)
     {
-        union vkd3d_predicate_command_direct_args args;
-        args.dispatch.x = x;
-        args.dispatch.y = y;
-        args.dispatch.z = z;
+        union vkd3d_predicate_command_direct_args pred_args;
+        pred_args.dispatch.x = x;
+        pred_args.dispatch.y = y;
+        pred_args.dispatch.z = z;
 
-        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DISPATCH, 0, &args, &scratch))
+        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DISPATCH, 0,
+                &pred_args, &args.scratch))
             return;
     }
 
     d3d12_command_list_end_transfer_batch(list, true);
 
-    if (!d3d12_command_list_update_compute_state(list))
-    {
-        WARN("Failed to update compute state, ignoring dispatch.\n");
-        return;
-    }
-
-    list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
-
-    if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, x, y, z));
-    else
-        VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset));
-
-    VKD3D_BREADCRUMB_AUX32(x);
-    VKD3D_BREADCRUMB_AUX32(y);
-    VKD3D_BREADCRUMB_AUX32(z);
-    VKD3D_BREADCRUMB_COMMAND(DISPATCH);
-
-    d3d12_command_list_check_compute_barrier(list);
+    d3d12_command_list_stereo_run_dispatch(list, d3d12_command_list_dispatch_body, &args);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_list_iface *iface,
@@ -9978,10 +11124,13 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
         copy_info.pRegions = region;
 
         VK_CALL(vkCmdCopyImage2(list->cmd.vk_command_buffer, &copy_info));
+        /* Stereo (T1): stereo->stereo on both twins, mono->stereo broadcast, stereo->mono eye 0 only. */
+        vkd3d_stereo_copy_image_twins(list, dst_resource, src_resource, &copy_info);
     }
     else
     {
         VKD3D_BREADCRUMB_TAG("CopyWithRenderpass");
+        vkd3d_stereo_warn_unmirrored(dst_resource, src_resource, "render-pass image copy");
 
         dst_view = src_view = NULL;
 
@@ -11014,6 +12163,7 @@ static void d3d12_command_list_copy_texture_region(struct d3d12_command_list *li
         }
 
         VK_CALL(vkCmdCopyBufferToImage2(list->cmd.vk_command_buffer, &copy_info));
+        vkd3d_stereo_copy_buffer_to_image_twin(list, dst_resource, &copy_info);
 
         if (!unified)
         {
@@ -12268,6 +13418,9 @@ static void d3d12_command_list_execute_resolve(struct d3d12_command_list *list,
     VkViewport viewport;
     unsigned int i, j;
 
+    if (path != VKD3D_RESOLVE_IMAGE_PATH_DIRECT)
+        vkd3d_stereo_warn_unmirrored(dst_resource, src_resource, "render-pass/compute resolve");
+
     if (path == VKD3D_RESOLVE_IMAGE_PATH_DIRECT)
     {
         memset(&resolve_info, 0, sizeof(resolve_info));
@@ -12280,6 +13433,7 @@ static void d3d12_command_list_execute_resolve(struct d3d12_command_list *list,
         resolve_info.pRegions = regions;
 
         VK_CALL(vkCmdResolveImage2(list->cmd.vk_command_buffer, &resolve_info));
+        vkd3d_stereo_resolve_image_twins(list, dst_resource, src_resource, &resolve_info);
     }
     else if (path == VKD3D_RESOLVE_IMAGE_PATH_COMPUTE_PIPELINE)
     {
@@ -12710,6 +13864,7 @@ static void d3d12_command_list_resolve_subresource(struct d3d12_command_list *li
     {
         dep_info.imageMemoryBarrierCount = vk_image_barriers[1].dstAccessMask ? 2 : 1;
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+        vkd3d_stereo_mirror_image_barriers(list, &dep_info);
     }
 
     /* Resolves do not count as placed resource initialization, only copies do. */
@@ -12736,6 +13891,7 @@ static void d3d12_command_list_resolve_subresource(struct d3d12_command_list *li
                 vk_image_barriers[1].oldLayout != vk_image_barriers[1].newLayout ||
                 vk_image_barriers[1].dstAccessMask ? 2 : 1;
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+        vkd3d_stereo_mirror_image_barriers(list, &dep_info);
     }
     else
     {
@@ -13462,6 +14618,10 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
 
     if (dep_info.imageMemoryBarrierCount || dep_info.memoryBarrierCount)
     {
+        if (list->device->stereo.stats_interval)
+            vkd3d_atomic_uint32_increment(&list->device->stereo.stats[VKD3D_STEREO_STAT_BARRIERS],
+                    vkd3d_memory_order_relaxed);
+
         d3d12_command_list_check_end_of_command_list_cleanup(list);
 
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
@@ -13524,6 +14684,7 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
         const VkImageMemoryBarrier2 *image_barrier)
 {
     bool layout_match, compatible_match, skip_transition;
+    VkImageMemoryBarrier2 twin_barrier;
     uint32_t i;
 
     /* To make the fusing as solid as possible, we want to fuse all aspects into one barrier.
@@ -13591,6 +14752,12 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
     }
 
     batch->vk_image_barriers[batch->image_barrier_count++] = *image_barrier;
+
+    /* Stereo (T1): every layout transition on a stereo image is repeated on its
+     * twin so both are always in the same layout. The twin itself is not in the
+     * map, so this recurses exactly once. */
+    if (vkd3d_stereo_twin_image_barrier(list->device, image_barrier, &twin_barrier))
+        d3d12_command_list_barrier_batch_add_layout_transition(list, batch, &twin_barrier);
 }
 
 static void d3d12_command_list_barrier_batch_add_global_transition(
@@ -14438,6 +15605,66 @@ static void d3d12_command_list_set_descriptor_heaps_sets(struct d3d12_command_li
     vkd3d_pipeline_bindings_set_dirty_sets(&list->compute_bindings, dirty_mask);
 }
 
+/* Stereo (T2): rebase the bound CBV_SRV_UAV heap at +stereo_half for eye 1 and back for eye 0.
+ * Mirrors what d3d12_command_list_set_descriptor_heaps{,_buffers}() do when the heap VA changes,
+ * so table offsets, bindless indices and RAW_VA_ALIAS_DESCRIPTOR_BUFFER addressing all follow
+ * the pushed base unchanged. Sampler heaps have no shadow and are left alone. */
+void d3d12_command_list_stereo_set_heap_eye(struct d3d12_command_list *list, unsigned int eye)
+{
+    struct d3d12_descriptor_heap *heap;
+    VkDeviceAddress va;
+
+    if (!list->device->stereo.enabled)
+        return;
+
+    if (d3d12_device_use_descriptor_heap(list->device))
+    {
+        /* Union member .buffers is only valid for the heap / descriptor buffer models. */
+        heap = list->descriptor_heap.buffers.resource.heap;
+        if (!heap || !heap->stereo_half)
+            return;
+
+        va = heap->descriptor_buffer.va + (eye ? heap->stereo_half : 0);
+        if (list->descriptor_heap.buffers.resource.va == va)
+            return;
+
+        /* Heap state is not captured by DGC batches: the replay (T3) owns batch ordering and must
+         * not have a batch pending across an eye switch. No flush here, it could recurse. */
+
+        /* size and reserved_offset describe one eye image and stay as SetDescriptorHeaps left them. */
+        list->descriptor_heap.buffers.resource.va = va;
+
+        /* Inline red zone push data carries the heap VA. */
+        d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, false, NULL);
+        d3d12_command_list_invalidate_root_parameters(list, &list->compute_bindings, false, NULL);
+
+        list->descriptor_heap.buffers.global_heap_dirty = true;
+        d3d12_command_list_update_global_descriptor_heap(list);
+    }
+    else if (d3d12_device_uses_descriptor_buffers(list->device))
+    {
+        heap = list->descriptor_heap.buffers.resource.heap;
+        if (!heap || !heap->stereo_half)
+            return;
+
+        va = heap->descriptor_buffer.va + (eye ? heap->stereo_half : 0);
+        if (list->descriptor_heap.buffers.db.heap_va_resource == va)
+            return;
+
+        /* Per-set offsets (db.vk_offsets) are relative to the buffer address and stay the same. */
+        list->descriptor_heap.buffers.db.heap_va_resource = va;
+        list->descriptor_heap.buffers.global_heap_dirty = true;
+        /* Descriptor buffers also need push descriptors and set offsets re-emitted. */
+        d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
+        d3d12_command_list_invalidate_root_parameters(list, &list->compute_bindings, true, NULL);
+    }
+    else
+    {
+        /* Legacy descriptor sets cannot be rebased; heaps never get a shadow half on this model. */
+        FIXME_ONCE("stereo: heap model legacy descriptor sets unsupported, eye %u keeps the eye-0 descriptors.\n", eye);
+    }
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(d3d12_command_list_iface *iface,
         UINT heap_count, ID3D12DescriptorHeap *const *heaps)
 {
@@ -14472,6 +15699,11 @@ static void d3d12_command_list_set_root_signature(struct d3d12_command_list *lis
 
     bindings->root_signature = root_signature;
     bindings->static_sampler_set = VK_NULL_HANDLE;
+
+    /* Root parameters are undefined after a signature change; drop option A's view buffers. */
+    list->stereo.viewcb_mask[bindings == &list->compute_bindings] = 0;
+    list->stereo.viewcb_active_mask[bindings == &list->compute_bindings] = 0;
+    list->stereo.viewcb_shear_mask[bindings == &list->compute_bindings] = 0;
 
     if (root_signature)
         bindings->static_sampler_set = root_signature->vk_sampler_set;
@@ -14855,6 +16087,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootConstantBufferVie
     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
             iface, root_parameter_index, address);
 
+    d3d12_command_list_stereo_viewcb_bind(list, 1, root_parameter_index, address);
+
     d3d12_command_list_set_root_descriptor(list, &list->compute_bindings,
             root_parameter_index, address);
 }
@@ -14866,6 +16100,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootConstantBufferVi
 
     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
             iface, root_parameter_index, address);
+
+    d3d12_command_list_stereo_viewcb_bind(list, 0, root_parameter_index, address);
 
     d3d12_command_list_set_root_descriptor(list, &list->graphics_bindings,
             root_parameter_index, address);
@@ -15534,7 +16770,22 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
         writable = false;
     }
 
-    if (attachment_idx < 0 || !writable)
+    /* Stereo (T1): a deferred clear may be fused into the next pass's loadOp and an
+     * inline clear only reaches the bound eye-0 attachment; neither path sees the
+     * twin. Record stereo clears right away through load_attachment(), which
+     * records one clear pass per eye. */
+    if (d3d12_resource_is_stereo(resource))
+    {
+        d3d12_command_list_end_current_render_pass(list, false);
+
+        vk_subresource_range = vk_subresource_range_from_view(view);
+        d3d12_command_list_flush_clears(list, resource, &vk_subresource_range);
+
+        d3d12_command_list_load_attachment(list, resource, view,
+                clear_aspects, clear_value, rect_count, rects,
+                VK_ATTACHMENT_LOAD_OP_CLEAR);
+    }
+    else if (attachment_idx < 0 || !writable)
     {
         /* View currently not bound as a render target, or bound but
          * the render pass isn't active and we're only going to clear
@@ -15607,6 +16858,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearDepthStencilView(d3d12_com
         WARN("Not clearing any aspects.\n");
         return;
     }
+
+    /* Auto-convergence evidence: the clear value tells reverse-Z (0) from forward-Z (1). */
+    if ((clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && list->device->stereo.autoconv &&
+            dsv_desc->resource && dsv_desc->view && dsv_desc->view->stereo_twin)
+        vkd3d_stereo_depth_note_clear(&list->stereo_depth_notes, dsv_desc->resource, depth);
 
     d3d12_command_list_clear_attachment(list, dsv_desc->resource, dsv_desc->view,
             clear_aspects, &clear_value, rect_count, rects);
@@ -15806,6 +17062,8 @@ struct vkd3d_clear_uav_info
     struct vkd3d_view *view;
     uint32_t heap_index;
     bool use_heap;
+    /* Stereo (T1): set on the recursive eye-1 pass of d3d12_command_list_clear_uav(). */
+    bool stereo_twin_pass;
 
     union
     {
@@ -15813,6 +17071,10 @@ struct vkd3d_clear_uav_info
         struct vkd3d_descriptor_metadata_buffer_view buffer;
     } u;
 };
+
+static void d3d12_command_list_clear_uav_stereo_twin(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, const struct vkd3d_clear_uav_info *args,
+        const VkClearColorValue *clear_color, UINT rect_count, const D3D12_RECT *rects);
 
 static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
         struct d3d12_resource *resource, const struct vkd3d_clear_uav_info *args,
@@ -16013,6 +17275,10 @@ static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
         list->cmd.clear_uav_pending = true;
 
     d3d12_command_list_debug_mark_end_region(list);
+
+    /* Stereo (T1): repeat the clear on the twin through a view of the twin image. */
+    if (!args->stereo_twin_pass && d3d12_resource_is_texture(resource) && resource->stereo_twin.image)
+        d3d12_command_list_clear_uav_stereo_twin(list, resource, args, clear_color, rect_count, rects);
 
     VKD3D_BREADCRUMB_RESOURCE(resource);
     VKD3D_BREADCRUMB_COMMAND(CLEAR_UAV);
@@ -16227,6 +17493,7 @@ static void d3d12_command_list_clear_uav_with_copy(struct d3d12_command_list *li
                 copy_region.imageSubresource.baseArrayLayer = base_layer + j;
 
             VK_CALL(vkCmdCopyBufferToImage2(list->cmd.vk_command_buffer, &copy_info));
+            vkd3d_stereo_copy_buffer_to_image_twin(list, resource, &copy_info);
         }
     }
 
@@ -16309,6 +17576,7 @@ static inline bool vkd3d_clear_uav_info_from_metadata(struct vkd3d_clear_uav_inf
     args->view = NULL;
     args->use_heap = false;
     args->heap_index = UINT32_MAX;
+    args->stereo_twin_pass = false;
 
     if (metadata->info.flags & VKD3D_DESCRIPTOR_FLAG_IMAGE_VIEW)
     {
@@ -16440,6 +17708,48 @@ static void vkd3d_texture_view_desc_convert_from_metadata(
     {
         desc->layer_idx = meta->first_array_slice;
         desc->layer_count = meta->array_size;
+    }
+}
+
+/* Stereo (T1): eye-1 pass of a shader UAV clear. Rebuilds the eye-0 view
+ * description from the descriptor metadata (as the ClearUnorderedAccessView*
+ * entry points do) against the twin image, then re-enters clear_uav once. */
+static void d3d12_command_list_clear_uav_stereo_twin(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, const struct vkd3d_clear_uav_info *args,
+        const VkClearColorValue *clear_color, UINT rect_count, const D3D12_RECT *rects)
+{
+    struct vkd3d_clear_uav_info twin_args = *args;
+    struct vkd3d_texture_view_desc view_desc;
+    struct vkd3d_view *twin_view = NULL;
+    const struct vkd3d_format *format;
+
+    if (!(format = vkd3d_get_format(list->device, args->clear_dxgi_format, false)))
+        return;
+
+    vkd3d_texture_view_desc_convert_from_metadata(resource, format, &view_desc, &args->u.image);
+    view_desc.image = resource->stereo_twin.image;
+
+    twin_args.stereo_twin_pass = true;
+    twin_args.view = NULL;
+    twin_args.heap_index = d3d12_command_list_allocate_meta_image_view(list, &view_desc, VK_IMAGE_LAYOUT_GENERAL);
+    twin_args.use_heap = twin_args.heap_index != UINT32_MAX;
+
+    if (!twin_args.use_heap)
+    {
+        if (!vkd3d_create_texture_view(list->device, &view_desc, &twin_view))
+        {
+            ERR("Failed to create stereo twin image view for ClearUAV.\n");
+            return;
+        }
+        twin_args.view = twin_view;
+    }
+
+    d3d12_command_list_clear_uav(list, resource, &twin_args, clear_color, rect_count, rects);
+
+    if (twin_view)
+    {
+        d3d12_command_allocator_add_view(list->allocator, twin_view);
+        vkd3d_view_decref(twin_view, list->device);
     }
 }
 
@@ -16748,6 +18058,7 @@ static bool d3d12_command_list_clear_uav_builtin(struct d3d12_command_list *list
         VK_CALL(vkCmdClearColorImage(list->cmd.vk_command_buffer,
                 resource->res.vk_image, VK_IMAGE_LAYOUT_GENERAL,
                 &color, 1, &vk_subresource_range));
+        vkd3d_stereo_clear_color_image_twin(list, resource, VK_IMAGE_LAYOUT_GENERAL, &color, &vk_subresource_range);
         d3d12_command_list_debug_mark_end_region(list);
     }
 
@@ -18300,6 +19611,11 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
         return;
     }
 
+    /* The stereo eye block is part of the push state that preprocess / execute
+     * capture from this command buffer; push tokens rewrite only the signature's
+     * own constant ranges. */
+    d3d12_command_list_stereo_push_block(list, signature->pipeline_type);
+
     if (!preprocess_va)
     {
         if (FAILED(hr = d3d12_command_signature_allocate_preprocess_memory_for_list(
@@ -18533,6 +19849,180 @@ void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
             state ? &state->ID3D12PipelineState_iface : NULL);
 }
 
+struct d3d12_command_list_execute_indirect_args
+{
+    struct d3d12_command_signature *signature;
+    struct d3d12_resource *arg_impl;
+    struct d3d12_resource *count_impl;
+    UINT64 arg_buffer_offset;
+    UINT64 count_buffer_offset;
+    UINT max_command_count;
+    uint32_t unrolled_stride;
+    enum vkd3d_dgc_mode dgc_mode;
+    struct vkd3d_scratch_allocation scratch;
+};
+
+static void d3d12_command_list_execute_indirect_template_body(struct d3d12_command_list *list, void *ctx)
+{
+    const struct d3d12_command_list_execute_indirect_args *args = ctx;
+
+    d3d12_command_list_execute_indirect_state_template_dgc(list, args->signature,
+            args->max_command_count,
+            args->arg_impl, args->arg_buffer_offset,
+            args->count_impl, args->count_buffer_offset, args->dgc_mode, 0, 0);
+}
+
+/* The plain (no state template) ExecuteIndirect cases. scratch and unrolled_stride
+ * were resolved by the caller; the count path for DISPATCH already unrolled the
+ * arguments to tightly packed VkDispatchIndirectCommands. */
+static void d3d12_command_list_execute_indirect_plain_body(struct d3d12_command_list *list, void *ctx)
+{
+    const struct d3d12_command_list_execute_indirect_args *args = ctx;
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const D3D12_COMMAND_SIGNATURE_DESC *signature_desc = &args->signature->desc;
+    const D3D12_INDIRECT_ARGUMENT_DESC *last_arg_desc;
+    struct vkd3d_scratch_allocation scratch = args->scratch;
+    struct d3d12_resource *arg_impl = args->arg_impl;
+    UINT64 arg_buffer_offset = args->arg_buffer_offset;
+    UINT max_command_count = args->max_command_count;
+    bool indirect_count;
+    unsigned int i;
+
+    last_arg_desc = &signature_desc->pArgumentDescs[signature_desc->NumArgumentDescs - 1];
+    indirect_count = args->count_impl || list->predication.fallback_enabled;
+
+    switch (last_arg_desc->Type)
+    {
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+            {
+                WARN("Failed to begin render pass, ignoring draw.\n");
+                break;
+            }
+
+            d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_GRAPHICS);
+
+            if (indirect_count)
+            {
+                VK_CALL(vkCmdDrawIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+                        max_command_count, signature_desc->ByteStride));
+            }
+            else
+            {
+                VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                        arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
+            }
+            break;
+
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+            if (!d3d12_command_list_update_index_buffer(list))
+                break;
+
+            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+            {
+                WARN("Failed to begin render pass, ignoring draw.\n");
+                break;
+            }
+
+            d3d12_command_list_check_index_buffer_strip_cut_value(list);
+
+            d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_GRAPHICS);
+
+            if (indirect_count)
+            {
+                VK_CALL(vkCmdDrawIndexedIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+                        max_command_count, signature_desc->ByteStride));
+            }
+            else
+            {
+                VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                        arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
+            }
+            break;
+
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
+            {
+                WARN("Failed to begin render pass, ignoring draw.\n");
+                break;
+            }
+
+            d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS);
+
+            if (indirect_count)
+            {
+                VK_CALL(vkCmdDrawMeshTasksIndirectCountEXT(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+                        max_command_count, signature_desc->ByteStride));
+            }
+            else
+            {
+                /* Not very useful to do MDI without state change with mesh shaders, but ...
+                 * Has to work. */
+                VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer,
+                        scratch.buffer, scratch.offset,
+                        max_command_count, signature_desc->ByteStride));
+            }
+            break;
+
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+            /* If we're breaking suspend resume here, need to latch conditional rendering state now.
+             * Otherwise, it will be refreshed in begin_render_pass. */
+            d3d12_command_list_update_conditional_rendering_state(list, false);
+            if (!d3d12_command_list_update_compute_state(list))
+            {
+                WARN("Failed to update compute state, ignoring dispatch.\n");
+                break;
+            }
+
+            d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_COMPUTE);
+
+            /* Without state changes, we can always just unroll the dispatches.
+             * Not the most useful feature ever, but it has to work. */
+            for (i = 0; i < max_command_count; i++)
+            {
+                VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset));
+                VKD3D_BREADCRUMB_AUX32(i);
+                VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT_UNROLL_COMPUTE);
+                scratch.offset += args->unrolled_stride;
+            }
+            break;
+
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
+            /* If we're breaking suspend resume here, need to latch conditional rendering state now. */
+            d3d12_command_list_update_conditional_rendering_state(list, false);
+            if (max_command_count != 1)
+                FIXME("Ignoring command count %u.\n", max_command_count);
+
+            if (args->count_impl)
+            {
+                FIXME_ONCE("Count buffers not supported for indirect ray dispatch.\n");
+                break;
+            }
+
+            if (!d3d12_command_list_update_raygen_state(list))
+            {
+                WARN("Failed to update raygen state, ignoring ray dispatch.\n");
+                break;
+            }
+
+            if (!list->device->device_info.ray_tracing_maintenance1_features.rayTracingPipelineTraceRaysIndirect2)
+            {
+                WARN("TraceRaysIndirect2 is not supported, ignoring ray dispatch.\n");
+                break;
+            }
+
+            VK_CALL(vkCmdTraceRaysIndirect2KHR(list->cmd.vk_command_buffer, scratch.va));
+            break;
+
+        default:
+            FIXME("Ignoring unhandled argument type %#x.\n", last_arg_desc->Type);
+            break;
+    }
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_list_iface *iface,
         ID3D12CommandSignature *command_signature, UINT max_command_count, ID3D12Resource *arg_buffer,
         UINT64 arg_buffer_offset, ID3D12Resource *count_buffer, UINT64 count_buffer_offset)
@@ -18541,12 +20031,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     struct d3d12_resource *count_impl = impl_from_ID3D12Resource(count_buffer);
     struct d3d12_resource *arg_impl = impl_from_ID3D12Resource(arg_buffer);
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const D3D12_COMMAND_SIGNATURE_DESC *signature_desc = &sig_impl->desc;
+    enum d3d12_command_list_stereo_replay_kind stereo_kind;
+    struct d3d12_command_list_execute_indirect_args args;
     const D3D12_INDIRECT_ARGUMENT_DESC *last_arg_desc;
     struct vkd3d_scratch_allocation scratch;
     uint32_t unrolled_stride;
-    unsigned int i;
 
     TRACE("iface %p, command_signature %p, max_command_count %u, arg_buffer %p, "
             "arg_buffer_offset %#"PRIx64", count_buffer %p, count_buffer_offset %#"PRIx64".\n",
@@ -18577,12 +20067,47 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
 
     d3d12_command_list_end_transfer_batch(list, true);
 
+    memset(&args, 0, sizeof(args));
+    args.signature = sig_impl;
+    args.arg_impl = arg_impl;
+    args.count_impl = count_impl;
+    args.arg_buffer_offset = arg_buffer_offset;
+    args.count_buffer_offset = count_buffer_offset;
+    args.max_command_count = max_command_count;
+
     if (sig_impl->requires_state_template)
     {
-        d3d12_command_list_execute_indirect_state_template_dgc(list, sig_impl,
-                max_command_count,
-                arg_impl, arg_buffer_offset,
-                count_impl, count_buffer_offset, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
+        stereo_kind = sig_impl->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ?
+                d3d12_command_list_stereo_classify_dispatch(list) :
+                d3d12_command_list_stereo_classify_draw(list);
+
+        if (stereo_kind == VKD3D_STEREO_REPLAY_NONE)
+        {
+            args.dgc_mode = VKD3D_DGC_MODE_APPLICATION_CALL;
+            d3d12_command_list_execute_indirect_template_body(list, &args);
+        }
+        else
+        {
+            /* The DGC batch would defer the record past the eye switch, so flush it
+             * and record each eye immediately. This is the path a flushed single-draw
+             * batch takes (patching is dropped there as well). Whether the eye block
+             * pushed before vkCmdExecuteGeneratedCommandsEXT survives the signature's
+             * own push tokens is unverified on real drivers. */
+            static bool warned_template_replay;
+
+            if (!warned_template_replay)
+            {
+                WARN("Stereo: replaying a state-template ExecuteIndirect per eye; "
+                        "the eye block's interaction with DGC push tokens is unverified.\n");
+                warned_template_replay = true;
+            }
+
+            d3d12_command_list_flush_dgc_batch(list);
+            args.dgc_mode = VKD3D_DGC_MODE_PREPROCESS_AND_EXECUTE;
+            d3d12_command_list_stereo_replay(list, stereo_kind,
+                    d3d12_command_list_execute_indirect_template_body, &args);
+        }
+
         VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT_TEMPLATE);
         return;
     }
@@ -18600,7 +20125,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
 
     if (list->predication.fallback_enabled)
     {
-        union vkd3d_predicate_command_direct_args args;
+        union vkd3d_predicate_command_direct_args pred_args;
         enum vkd3d_predicate_command_type type;
         VkDeviceAddress indirect_va;
 
@@ -18615,7 +20140,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
                 }
                 else
                 {
-                    args.draw_count = max_command_count;
+                    pred_args.draw_count = max_command_count;
                     type = VKD3D_PREDICATE_COMMAND_DRAW_INDIRECT;
                     indirect_va = 0;
                 }
@@ -18632,7 +20157,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
                 return;
         }
 
-        if (!d3d12_command_list_emit_predicated_command(list, type, indirect_va, &args, &scratch))
+        if (!d3d12_command_list_emit_predicated_command(list, type, indirect_va, &pred_args, &scratch))
             return;
     }
     else if (count_buffer)
@@ -18663,126 +20188,26 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
         scratch.va = arg_impl->res.va + arg_buffer_offset;
     }
 
+    /* arg_buffer_offset was adjusted by argument_buffer_offset_for_command above. */
+    args.arg_buffer_offset = arg_buffer_offset;
+    args.unrolled_stride = unrolled_stride;
+    args.scratch = scratch;
+
     switch (last_arg_desc->Type)
     {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
-            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
-            {
-                WARN("Failed to begin render pass, ignoring draw.\n");
-                break;
-            }
-
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
-            }
-            break;
-
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
-            if (!d3d12_command_list_update_index_buffer(list))
-                break;
-
-            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
-            {
-                WARN("Failed to begin render pass, ignoring draw.\n");
-                break;
-            }
-
-            d3d12_command_list_check_index_buffer_strip_cut_value(list);
-
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawIndexedIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
-            }
-            break;
-
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
-            {
-                WARN("Failed to begin render pass, ignoring draw.\n");
-                break;
-            }
-
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawMeshTasksIndirectCountEXT(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                /* Not very useful to do MDI without state change with mesh shaders, but ...
-                 * Has to work. */
-                VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer,
-                        scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
+            /* Per eye when stereo, per half for a VKD3D_SBS_UI_SPLIT back buffer draw. */
+            d3d12_command_list_stereo_run_draw(list, d3d12_command_list_execute_indirect_plain_body, &args);
             break;
 
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
-            /* If we're breaking suspend resume here, need to latch conditional rendering state now.
-             * Otherwise, it will be refreshed in begin_render_pass. */
-            d3d12_command_list_update_conditional_rendering_state(list, false);
-            if (!d3d12_command_list_update_compute_state(list))
-            {
-                WARN("Failed to update compute state, ignoring dispatch.\n");
-                break;
-            }
-
-            /* Without state changes, we can always just unroll the dispatches.
-             * Not the most useful feature ever, but it has to work. */
-            for (i = 0; i < max_command_count; i++)
-            {
-                VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset));
-                VKD3D_BREADCRUMB_AUX32(i);
-                VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT_UNROLL_COMPUTE);
-                scratch.offset += unrolled_stride;
-            }
-            break;
-
-        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
-            /* If we're breaking suspend resume here, need to latch conditional rendering state now. */
-            d3d12_command_list_update_conditional_rendering_state(list, false);
-            if (max_command_count != 1)
-                FIXME("Ignoring command count %u.\n", max_command_count);
-
-            if (count_buffer)
-            {
-                FIXME_ONCE("Count buffers not supported for indirect ray dispatch.\n");
-                break;
-            }
-
-            if (!d3d12_command_list_update_raygen_state(list))
-            {
-                WARN("Failed to update raygen state, ignoring ray dispatch.\n");
-                break;
-            }
-
-            if (!list->device->device_info.ray_tracing_maintenance1_features.rayTracingPipelineTraceRaysIndirect2)
-            {
-                WARN("TraceRaysIndirect2 is not supported, ignoring ray dispatch.\n");
-                break;
-            }
-
-            VK_CALL(vkCmdTraceRaysIndirect2KHR(list->cmd.vk_command_buffer, scratch.va));
+            d3d12_command_list_stereo_run_dispatch(list, d3d12_command_list_execute_indirect_plain_body, &args);
             break;
 
         default:
-            FIXME("Ignoring unhandled argument type %#x.\n", last_arg_desc->Type);
+            d3d12_command_list_execute_indirect_plain_body(list, &args);
             break;
     }
 
@@ -20262,6 +21687,7 @@ static void d3d12_command_list_resolve_render_pass_attachments(struct d3d12_comm
     }
 
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    vkd3d_stereo_mirror_image_barriers(list, &dep_info);
 
     for (i = 0; i < list->rtv_resolve_count; i++)
     {
@@ -20277,6 +21703,7 @@ static void d3d12_command_list_resolve_render_pass_attachments(struct d3d12_comm
 
     dep_info.pImageMemoryBarriers = barriers + barrier_count;
     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    vkd3d_stereo_mirror_image_barriers(list, &dep_info);
 
     if (barriers != local_barriers)
         vkd3d_free(barriers);
@@ -20740,6 +22167,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
                     (dsv_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)))
             {
                 list->dsv = *rtv_desc;
+
+                if (depth_stencil->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
+                        list->device->stereo.autoconv && rtv_desc->view && rtv_desc->view->stereo_twin)
+                    vkd3d_stereo_depth_note_clear(&list->stereo_depth_notes, rtv_desc->resource,
+                            depth_stencil->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth);
 
                 VKD3D_BREADCRUMB_COOKIE(rtv_desc->view->cookie.index);
                 VKD3D_BREADCRUMB_TAG("DSV bind");
@@ -21836,12 +23268,39 @@ static VkStridedDeviceAddressRegionKHR convert_strided_range(
     return table;
 }
 
+struct d3d12_command_list_dispatch_rays_args
+{
+    const VkStridedDeviceAddressRegionKHR *raygen;
+    const VkStridedDeviceAddressRegionKHR *miss;
+    const VkStridedDeviceAddressRegionKHR *hit;
+    const VkStridedDeviceAddressRegionKHR *callable;
+    const D3D12_DISPATCH_RAYS_DESC *desc;
+};
+
+static void d3d12_command_list_dispatch_rays_body(struct d3d12_command_list *list, void *ctx)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const struct d3d12_command_list_dispatch_rays_args *args = ctx;
+
+    if (!d3d12_command_list_update_raygen_state(list))
+    {
+        WARN("Failed to update raygen state, ignoring dispatch.\n");
+        return;
+    }
+
+    /* TODO: Is DispatchRays predicated? */
+    VK_CALL(vkCmdTraceRaysKHR(list->cmd.vk_command_buffer,
+            args->raygen, args->miss, args->hit, args->callable,
+            args->desc->Width, args->desc->Height, args->desc->Depth));
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list_iface *iface,
         const D3D12_DISPATCH_RAYS_DESC *desc)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *props;
+    enum d3d12_command_list_stereo_replay_kind kind;
+    struct d3d12_command_list_dispatch_rays_args args;
     VkStridedDeviceAddressRegionKHR callable_table;
     VkStridedDeviceAddressRegionKHR raygen_table;
     VkStridedDeviceAddressRegionKHR miss_table;
@@ -21880,16 +23339,17 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list
 
     d3d12_command_list_end_transfer_batch(list, true);
 
-    if (!d3d12_command_list_update_raygen_state(list))
-    {
-        WARN("Failed to update raygen state, ignoring dispatch.\n");
-        return;
-    }
+    args.raygen = &raygen_table;
+    args.miss = &miss_table;
+    args.hit = &hit_table;
+    args.callable = &callable_table;
+    args.desc = desc;
 
-    /* TODO: Is DispatchRays predicated? */
-    VK_CALL(vkCmdTraceRaysKHR(list->cmd.vk_command_buffer,
-            &raygen_table, &miss_table, &hit_table, &callable_table,
-            desc->Width, desc->Height, desc->Depth));
+    kind = d3d12_command_list_stereo_classify_rays(list, desc);
+    if (kind == VKD3D_STEREO_REPLAY_NONE)
+        d3d12_command_list_dispatch_rays_body(list, &args);
+    else
+        d3d12_command_list_stereo_replay(list, kind, d3d12_command_list_dispatch_rays_body, &args);
 
     VKD3D_BREADCRUMB_AUX32(desc->Width);
     VKD3D_BREADCRUMB_AUX32(desc->Height);
@@ -22022,26 +23482,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetShadingRateImage(d3d12_com
     list->vrs_image = vrs_image;
 }
 
-static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list_iface *iface, UINT x, UINT y, UINT z)
+static void d3d12_command_list_dispatch_mesh_body(struct d3d12_command_list *list, void *ctx)
 {
-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    const struct d3d12_command_list_dispatch_args *args = ctx;
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    struct vkd3d_scratch_allocation scratch;
-
-    TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
-
-    d3d12_command_list_flush_dgc_batch(list);
-
-    if (list->predication.fallback_enabled)
-    {
-        union vkd3d_predicate_command_direct_args args;
-        args.dispatch.x = x;
-        args.dispatch.y = y;
-        args.dispatch.z = z;
-
-        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DISPATCH, 0, &args, &scratch))
-            return;
-    }
 
     if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
     {
@@ -22051,10 +23495,40 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
+    d3d12_command_list_stereo_push_block(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS);
+
     if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDrawMeshTasksEXT(list->cmd.vk_command_buffer, x, y, z));
+        VK_CALL(vkCmdDrawMeshTasksEXT(list->cmd.vk_command_buffer, args->x, args->y, args->z));
     else
-        VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+        VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer, args->scratch.buffer, args->scratch.offset, 1, 0));
+}
+
+static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list_iface *iface, UINT x, UINT y, UINT z)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    struct d3d12_command_list_dispatch_args args;
+
+    TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
+
+    d3d12_command_list_flush_dgc_batch(list);
+
+    args.x = x;
+    args.y = y;
+    args.z = z;
+
+    if (list->predication.fallback_enabled)
+    {
+        union vkd3d_predicate_command_direct_args pred_args;
+        pred_args.dispatch.x = x;
+        pred_args.dispatch.y = y;
+        pred_args.dispatch.z = z;
+
+        if (!d3d12_command_list_emit_predicated_command(list, VKD3D_PREDICATE_COMMAND_DISPATCH, 0,
+                &pred_args, &args.scratch))
+            return;
+    }
+
+    d3d12_command_list_stereo_run_draw(list, d3d12_command_list_dispatch_mesh_body, &args);
 }
 
 static bool d3d12_barrier_invalidates_indirect_arguments(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access)
@@ -25039,14 +26513,21 @@ static void d3d12_command_queue_transition_pool_add_barrier(struct d3d12_command
             const struct d3d12_resource *resource)
 {
     if (!vkd3d_array_reserve((void**)&pool->barriers, &pool->barriers_size,
-            pool->barriers_count + 1, sizeof(*pool->barriers)))
+            pool->barriers_count + 2, sizeof(*pool->barriers)))
     {
         ERR("Failed to allocate barriers.\n");
         return;
     }
 
     if (vk_image_memory_barrier_for_initial_transition(resource, &pool->barriers[pool->barriers_count]))
+    {
         pool->barriers_count++;
+
+        /* Stereo (T1): the twin starts UNDEFINED as well and takes the same transition. */
+        if (vkd3d_stereo_initial_transition_twin(resource,
+                &pool->barriers[pool->barriers_count - 1], &pool->barriers[pool->barriers_count]))
+            pool->barriers_count++;
+    }
 }
 
 static void d3d12_command_queue_transition_pool_add_query_heap(struct d3d12_command_queue_transition_pool *pool,

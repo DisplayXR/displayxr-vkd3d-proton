@@ -1251,7 +1251,10 @@ static HRESULT vkd3d_allocation_assign_gpu_address(struct vkd3d_memory_allocatio
 
     /* Internal scratch buffers are not visible to application so we never have to map it back to VkBuffer. */
     if (!(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH))
+    {
+        allocation->resource.stereo_is_allocation = true;
         vkd3d_va_map_insert(&allocator->va_map, &allocation->resource);
+    }
     return S_OK;
 }
 

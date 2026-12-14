@@ -762,6 +762,7 @@ static HRESULT vkd3d_instance_init(struct vkd3d_instance *instance,
         vkd3d_free(layers);
     }
 
+    vkd3d_stereo_bridge_layer_enable();
     vr = vk_global_procs->vkCreateInstance(&instance_info, NULL, &vk_instance);
     if (vr < 0)
     {
@@ -3904,6 +3905,10 @@ static void d3d12_device_destroy(struct d3d12_device *device)
 
     d3d_destruction_notifier_free(&device->destruction_notifier);
 
+    /* Stereo auto-convergence holds internal resource references; drop them while destroying
+     * a resource still works. */
+    vkd3d_stereo_autoconv_release_resources(device);
+
     if (device->internal_sparse_queue)
         d3d12_device_unmap_vkd3d_queue(device->internal_sparse_queue, NULL);
 
@@ -3939,6 +3944,7 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     vkd3d_view_map_destroy(&device->sampler_map.map, device);
     vkd3d_meta_ops_cleanup(&device->meta_ops, device);
     vkd3d_bindless_state_cleanup(&device->bindless_state, device);
+    vkd3d_stereo_device_cleanup(device);
     d3d12_device_destroy_vkd3d_queues(device);
     VK_CALL(vkDestroySemaphore(device->vk_device, device->sparse_init_timeline, NULL));
     vkd3d_null_rtas_allocation_cleanup(&device->null_rtas_allocation, device);
@@ -6478,10 +6484,20 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_generi
 
     if (VKD3D_EXPECT_TRUE(descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
     {
-        d3d12_desc_copy_embedded_resource(
-                dst_descriptor_range_offset.ptr,
-                src_descriptor_range_offset.ptr,
-                device->bindless_state.cbv_srv_uav_size * descriptor_count);
+        /* Stereo (T1/T2): d3d12_desc_copy() does the same memcpy and also mirrors
+         * the range into the destination heap's eye-1 shadow half. */
+        if (device->stereo.enabled)
+        {
+            d3d12_desc_copy(dst_descriptor_range_offset.ptr, src_descriptor_range_offset.ptr,
+                    descriptor_count, descriptor_heap_type, device);
+        }
+        else
+        {
+            d3d12_desc_copy_embedded_resource(
+                    dst_descriptor_range_offset.ptr,
+                    src_descriptor_range_offset.ptr,
+                    device->bindless_state.cbv_srv_uav_size * descriptor_count);
+        }
     }
     else if (descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
     {
@@ -10377,6 +10393,20 @@ static void d3d12_device_replace_vtable(struct d3d12_device *device)
         return;
 #endif
 
+    /* Stereo (T1/T2): the vendor-tuned CopyDescriptorsSimple variants copy raw bytes
+     * (fast_pointer_bank / d3d12_desc_copy_embedded_resource) and never reach
+     * d3d12_desc_copy(), where the eye-1 shadow half is mirrored. Stay on the
+     * generic variants, whose CopyDescriptorsSimple goes through d3d12_desc_copy()
+     * (the default vtable already does for descriptor-buffer devices). */
+    if (device->stereo.enabled)
+    {
+        if (d3d12_device_use_descriptor_heap(device))
+            device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_heap_generic;
+        else if (d3d12_device_use_embedded_mutable_descriptors(device))
+            device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_embedded_generic;
+        return;
+    }
+
     /* Add special optimized paths that are tailored for known configurations.
      * If we don't find any, fall back to the generic path
      * (which is still very fast, but every nanosecond counts in these functions). */
@@ -10598,6 +10628,10 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_global_descriptor_buffer_init(&device->global_descriptor_buffer, device)))
         goto out_cleanup_memory_info;
 
+    /* Stereo mode (VKD3D_STEREO / VKD3D_CONFIG=stereo): parses the knobs into
+     * device->stereo. Cannot fail, nothing to undo on the error paths below. */
+    vkd3d_stereo_device_init(device);
+
     if (FAILED(hr = vkd3d_bindless_state_init(&device->bindless_state, device)))
         goto out_cleanup_global_descriptor_buffer;
 
@@ -10663,6 +10697,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     d3d12_device_caps_init(device);
 
     vkd3d_init_shader_extensions(device);
+    /* Stereo: VKD3D_SHADER_QUIRK_STEREO_SHIFT re-keys the shader cache. Must run after
+     * d3d12_device_init_workarounds() copied the quirk template and before the key is hashed. */
+    vkd3d_stereo_device_apply_shader_quirks(device);
     vkd3d_compute_shader_interface_key(device);
 
     /* Make sure all extensions and shader interface keys are computed. */

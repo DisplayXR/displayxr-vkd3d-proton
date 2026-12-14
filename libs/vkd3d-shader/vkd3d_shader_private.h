@@ -67,6 +67,10 @@ int shader_parse_patch_constant_signature(const void *dxbc, size_t dxbc_length,
 
 void vkd3d_compute_dxbc_checksum(const void *dxbc, size_t size, uint32_t checksum[4]);
 
+/* dxbc_instance_fix.c: 1 = rewritten (vkd3d_free() *out_code), 0 = no fault found, < 0 = unreadable. */
+int vkd3d_shader_fix_instanced_stereo_instance_index(const void *code, size_t size,
+        void **out_code, size_t *out_size, unsigned int *patched_count);
+
 void vkd3d_shader_dump_spirv_shader(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader);
 void vkd3d_shader_dump_spirv_shader_export(vkd3d_shader_hash_t hash, const struct vkd3d_shader_code *shader,
         const char *export);

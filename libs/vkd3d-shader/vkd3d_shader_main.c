@@ -212,6 +212,32 @@ int vkd3d_shader_compile_dxbc(const struct vkd3d_shader_code *dxbc,
     is_dxil = shader_is_dxil(dxbc->code, dxbc->size);
     /* Shader models 4 through 6.x are handled externally through dxil-spirv. */
     spirv->meta.hash = 0;
+
+    if (!is_dxil && compile_args && compile_args->quirks &&
+            (compile_args->quirks->global_quirks & VKD3D_SHADER_QUIRK_UE_INSTANCED_STEREO_INDEX))
+    {
+        struct vkd3d_shader_code fixed;
+        unsigned int count = 0;
+        void *fixed_code;
+
+        memset(&fixed, 0, sizeof(fixed));
+        if (vkd3d_shader_fix_instanced_stereo_instance_index(dxbc->code, dxbc->size,
+                &fixed_code, &fixed.size, &count) == 1)
+        {
+            static uint32_t reported;
+            uint32_t n = vkd3d_atomic_uint32_increment(&reported, vkd3d_memory_order_relaxed);
+
+            if (n <= 8 || !(n & (n - 1)))
+                INFO("UE instanced stereo: per-instance load rewritten to the halved instance id in "
+                        "vertex shader %016"PRIx64" (%u load(s), shader %u so far).\n",
+                        vkd3d_shader_hash(dxbc), count, n);
+            fixed.code = fixed_code;
+            ret = vkd3d_shader_compile_dxil(&fixed, spirv, spirv_debug, shader_interface_info, compile_args, false);
+            vkd3d_free(fixed_code);
+            return ret;
+        }
+    }
+
     return vkd3d_shader_compile_dxil(dxbc, spirv, spirv_debug, shader_interface_info, compile_args, is_dxil);
 }
 
@@ -422,6 +448,9 @@ static const struct vkd3d_shader_quirk_mapping
     ENTRY(FORCE_FEEDBACK_LOOP),
     ENTRY(DEBUG_FORCE_MIN_WAVE64),
     ENTRY(FORCE_DENORM_LEGACY_FP16_CONVERSIONS),
+    ENTRY(STEREO_SHIFT),
+    ENTRY(STEREO_MONO_DISPATCH),
+    ENTRY(STEREO_STEREO_DISPATCH),
 };
 #undef ENTRY
 

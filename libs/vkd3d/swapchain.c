@@ -300,6 +300,8 @@ struct dxgi_vk_swap_chain
     {
         struct d3d12_resource *backbuffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
         VkImageView vk_image_views[DXGI_MAX_SWAP_CHAIN_BUFFERS];
+        /* Eye-1 views of the stereo twins, VK_NULL_HANDLE when the buffer is not stereo-tagged. */
+        VkImageView vk_stereo_twin_image_views[DXGI_MAX_SWAP_CHAIN_BUFFERS];
         uint64_t blit_count;
         uint64_t present_count;
         UINT index;
@@ -590,6 +592,7 @@ static void dxgi_vk_swap_chain_cleanup_common(struct dxgi_vk_swap_chain *chain)
         if (chain->user.backbuffers[i])
             vkd3d_resource_decref((ID3D12Resource *)&chain->user.backbuffers[i]->ID3D12Resource_iface);
         VK_CALL(vkDestroyImageView(chain->queue->device->vk_device, chain->user.vk_image_views[i], NULL));
+        VK_CALL(vkDestroyImageView(chain->queue->device->vk_device, chain->user.vk_stereo_twin_image_views[i], NULL));
     }
 }
 
@@ -756,6 +759,7 @@ static HRESULT dxgi_vk_swap_chain_allocate_user_buffer(struct dxgi_vk_swap_chain
     struct d3d12_device *device = chain->queue->device;
     D3D12_RESOURCE_DESC1 resource_desc;
     D3D12_HEAP_PROPERTIES heap_props;
+    HRESULT hr;
 
     memset(&resource_desc, 0, sizeof(resource_desc));
     memset(&heap_props, 0, sizeof(heap_props));
@@ -777,8 +781,13 @@ static HRESULT dxgi_vk_swap_chain_allocate_user_buffer(struct dxgi_vk_swap_chain
     heap_props.CreationNodeMask = 1;
     heap_props.VisibleNodeMask = 1;
 
-    return d3d12_resource_create_committed(device, &resource_desc, &heap_props, D3D12_HEAP_FLAG_NONE,
-            D3D12_RESOURCE_STATE_PRESENT, NULL, 0, NULL, NULL, ppResource);
+    if (FAILED(hr = d3d12_resource_create_committed(device, &resource_desc, &heap_props, D3D12_HEAP_FLAG_NONE,
+            D3D12_RESOURCE_STATE_PRESENT, NULL, 0, NULL, NULL, ppResource)))
+        return hr;
+
+    /* VKD3D_SBS_UI_SPLIT finds draws into a back buffer by this flag. */
+    (*ppResource)->flags |= VKD3D_RESOURCE_SWAPCHAIN_BUFFER;
+    return S_OK;
 }
 
 static HRESULT dxgi_vk_swap_chain_reallocate_user_buffers(struct dxgi_vk_swap_chain *chain)
@@ -793,12 +802,18 @@ static HRESULT dxgi_vk_swap_chain_reallocate_user_buffers(struct dxgi_vk_swap_ch
     if (chain->desc.BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
         return E_INVALIDARG;
 
+    /* The stereo tag rule compares texture extents against the swap-chain size,
+     * and the user buffers below are ordinary committed resources that tag themselves. */
+    vkd3d_stereo_notify_swapchain_size(chain->queue->device, chain->desc.Width, chain->desc.Height);
+
     for (i = 0; i < DXGI_MAX_SWAP_CHAIN_BUFFERS; i++)
     {
         old_resources[i] = chain->user.backbuffers[i];
         chain->user.backbuffers[i] = NULL;
         VK_CALL(vkDestroyImageView(chain->queue->device->vk_device, chain->user.vk_image_views[i], NULL));
         chain->user.vk_image_views[i] = VK_NULL_HANDLE;
+        VK_CALL(vkDestroyImageView(chain->queue->device->vk_device, chain->user.vk_stereo_twin_image_views[i], NULL));
+        chain->user.vk_stereo_twin_image_views[i] = VK_NULL_HANDLE;
     }
 
     memset(&view_info, 0, sizeof(view_info));
@@ -829,6 +844,20 @@ static HRESULT dxgi_vk_swap_chain_reallocate_user_buffers(struct dxgi_vk_swap_ch
             ERR("Failed to create image view for user image %u.\n", i);
             hr = E_OUTOFMEMORY;
             goto err;
+        }
+
+        /* Eye 1 lives in the twin image; present samples or blits it beside eye 0. */
+        if (d3d12_resource_is_stereo(chain->user.backbuffers[i]))
+        {
+            view_info.image = chain->user.backbuffers[i]->stereo_twin.image;
+            vr = VK_CALL(vkCreateImageView(chain->queue->device->vk_device, &view_info, NULL,
+                    &chain->user.vk_stereo_twin_image_views[i]));
+            if (vr < 0)
+            {
+                ERR("Failed to create stereo twin image view for user image %u.\n", i);
+                hr = E_OUTOFMEMORY;
+                goto err;
+            }
         }
     }
 
@@ -1135,6 +1164,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
 
     /* The present iteration on present thread has a similar counter and it will pick up the request from the ring. */
     chain->user.present_count += 1;
+    vkd3d_stereo_stats_present(chain->queue->device);
     request = &chain->request_ring[chain->user.present_count % ARRAY_SIZE(chain->request_ring)];
 
     request->swap_interval = SyncInterval;
@@ -2380,20 +2410,62 @@ static void dxgi_vk_swap_chain_present_signal_blit_semaphore(struct dxgi_vk_swap
     }
 }
 
+/* Stereo present (the stereo design notes, section 5). The user buffer
+ * holds eye 0 and its twin eye 1. VKD3D_STEREO_OUTPUT=sbs squeezes each eye into
+ * one half of the swapchain image, left / right presents one eye full size.
+ * Returns the number of sources (1 or 2) and fills images / views per source. */
+static unsigned int dxgi_vk_swap_chain_stereo_sources(struct dxgi_vk_swap_chain *chain,
+        struct d3d12_resource *user_backbuffer, VkImage *images, VkImageView *views, bool *sbs)
+{
+    struct d3d12_device *device = chain->queue->device;
+    uint32_t user_index = chain->request.user_index;
+
+    images[0] = user_backbuffer->res.vk_image;
+    views[0] = chain->user.vk_image_views[user_index];
+    *sbs = false;
+
+    if (!device->stereo.enabled || !d3d12_resource_is_stereo(user_backbuffer) ||
+            chain->user.vk_stereo_twin_image_views[user_index] == VK_NULL_HANDLE)
+        return 1;
+
+    switch (device->stereo.output)
+    {
+        case VKD3D_STEREO_OUTPUT_RIGHT:
+            images[0] = user_backbuffer->stereo_twin.image;
+            views[0] = chain->user.vk_stereo_twin_image_views[user_index];
+            return 1;
+
+        case VKD3D_STEREO_OUTPUT_SBS:
+            images[1] = user_backbuffer->stereo_twin.image;
+            views[1] = chain->user.vk_stereo_twin_image_views[user_index];
+            *sbs = true;
+            return 2;
+
+        case VKD3D_STEREO_OUTPUT_LEFT:
+        default:
+            return 1;
+    }
+}
+
 static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *chain, VkCommandBuffer vk_cmd, uint32_t swapchain_index)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
     VkRenderingAttachmentInfo attachment_info;
     struct d3d12_resource *user_backbuffer;
-    VkImageMemoryBarrier2 image_barrier[2];
+    VkImageMemoryBarrier2 image_barrier[3];
     VkDescriptorImageInfo image_info;
     VkWriteDescriptorSet write_info;
     struct d3d12_resource *resource;
     VkRenderingInfo rendering_info;
     VkDependencyInfo dep_info;
+    unsigned int source_count;
+    VkImageView source_views[2];
+    VkImage source_images[2];
     VkViewport viewport;
     bool blank_present;
     bool blit_command;
+    bool stereo_sbs;
+    unsigned int i;
 
     /* If application intends to present before we have rendered to it,
      * it is valid, but we need to ignore the blit, just clear backbuffer. */
@@ -2443,17 +2515,20 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
             viewport.width == (float)chain->present.backbuffer_width &&
             viewport.height == (float)chain->present.backbuffer_height;
 
+    user_backbuffer = chain->user.backbuffers[chain->request.user_index];
+    source_count = dxgi_vk_swap_chain_stereo_sources(chain, user_backbuffer,
+            source_images, source_views, &stereo_sbs);
+
     memset(&dep_info, 0, sizeof(dep_info));
     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep_info.imageMemoryBarrierCount = blit_command ? 2 : 1;
+    dep_info.imageMemoryBarrierCount = blit_command ? 1 + source_count : 1;
     dep_info.pImageMemoryBarriers = image_barrier;
 
     /* srcStage = COLOR_ATTACHMENT to link up to acquire semaphore. */
     memset(image_barrier, 0, sizeof(image_barrier));
     image_barrier[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     image_barrier[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-
-    user_backbuffer = chain->user.backbuffers[chain->request.user_index];
+    image_barrier[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 
     if (blit_command)
     {
@@ -2462,17 +2537,22 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
         image_barrier[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         image_barrier[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-        image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
-        image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
-        image_barrier[1].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-        image_barrier[1].oldLayout = user_backbuffer->common_layout;
-        image_barrier[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        image_barrier[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        image_barrier[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        image_barrier[1].image = user_backbuffer->res.vk_image;
-        image_barrier[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        image_barrier[1].subresourceRange.levelCount = 1;
-        image_barrier[1].subresourceRange.layerCount = 1;
+        /* The twin follows every layout transition of the user buffer, so it sits
+         * in the same common layout. */
+        for (i = 0; i < source_count; i++)
+        {
+            image_barrier[1 + i].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            image_barrier[1 + i].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            image_barrier[1 + i].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            image_barrier[1 + i].oldLayout = user_backbuffer->common_layout;
+            image_barrier[1 + i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            image_barrier[1 + i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            image_barrier[1 + i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            image_barrier[1 + i].image = source_images[i];
+            image_barrier[1 + i].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            image_barrier[1 + i].subresourceRange.levelCount = 1;
+            image_barrier[1 + i].subresourceRange.layerCount = 1;
+        }
     }
     else
     {
@@ -2517,15 +2597,29 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
         blit.srcOffsets[1].y = (int)chain->desc.Height;
         blit.srcOffsets[1].z = 1;
 
-        blit.dstOffsets[1].x = (int)chain->present.backbuffer_width;
         blit.dstOffsets[1].y = (int)chain->present.backbuffer_height;
         blit.dstOffsets[1].z = 1;
 
-        VK_CALL(vkCmdBlitImage(vk_cmd, user_backbuffer->res.vk_image,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                chain->present.vk_backbuffer_images[swapchain_index],
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1, &blit, VK_FILTER_LINEAR));
+        /* Side-by-side: eye i lands in the i'th horizontal half. */
+        for (i = 0; i < source_count; i++)
+        {
+            if (stereo_sbs)
+            {
+                blit.dstOffsets[0].x = (int)(i * chain->present.backbuffer_width / 2);
+                blit.dstOffsets[1].x = (int)((i + 1) * chain->present.backbuffer_width / 2);
+            }
+            else
+            {
+                blit.dstOffsets[0].x = 0;
+                blit.dstOffsets[1].x = (int)chain->present.backbuffer_width;
+            }
+
+            VK_CALL(vkCmdBlitImage(vk_cmd, source_images[i],
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    chain->present.vk_backbuffer_images[swapchain_index],
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1, &blit, VK_FILTER_LINEAR));
+        }
     }
     else
     {
@@ -2533,7 +2627,6 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
 
         if (!blank_present)
         {
-            VK_CALL(vkCmdSetViewport(vk_cmd, 0, 1, &viewport));
             VK_CALL(vkCmdSetScissor(vk_cmd, 0, 1, &rendering_info.renderArea));
             VK_CALL(vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     chain->present.pipeline.vk_pipeline));
@@ -2548,17 +2641,33 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
             write_info.dstBinding = 0;
             write_info.dstArrayElement = 0;
             write_info.descriptorCount = 1;
-            image_info.imageView = chain->user.vk_image_views[chain->request.user_index];
             image_info.imageLayout = user_backbuffer->common_layout;
             image_info.sampler = VK_NULL_HANDLE;
 
-            /* We will never have a heap here, so it's meaningless to try to use heap.
-             * It's expected that driver will inherit the heap if it cares.
-             * We could try using vkCmdBlitImage instead when possible. */
-            VK_CALL(vkCmdPushDescriptorSetKHR(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    chain->present.pipeline.vk_pipeline_layout, 0, 1, &write_info));
+            /* Side-by-side: the full-screen triangle maps the whole source onto
+             * the viewport, so a half-width viewport per eye squeezes it into its half. */
+            for (i = 0; i < source_count; i++)
+            {
+                VkViewport eye_viewport = viewport;
 
-            VK_CALL(vkCmdDraw(vk_cmd, 3, 1, 0, 0));
+                if (stereo_sbs)
+                {
+                    eye_viewport.width = viewport.width * 0.5f;
+                    eye_viewport.x = viewport.x + (float)i * eye_viewport.width;
+                }
+
+                image_info.imageView = source_views[i];
+
+                VK_CALL(vkCmdSetViewport(vk_cmd, 0, 1, &eye_viewport));
+
+                /* We will never have a heap here, so it's meaningless to try to use heap.
+                 * It's expected that driver will inherit the heap if it cares.
+                 * We could try using vkCmdBlitImage instead when possible. */
+                VK_CALL(vkCmdPushDescriptorSetKHR(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        chain->present.pipeline.vk_pipeline_layout, 0, 1, &write_info));
+
+                VK_CALL(vkCmdDraw(vk_cmd, 3, 1, 0, 0));
+            }
         }
 
         VK_CALL(vkCmdEndRendering(vk_cmd));
@@ -2566,15 +2675,18 @@ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *cha
 
     if (blit_command)
     {
-		image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
         image_barrier[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
-        image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
-        image_barrier[1].srcAccessMask = VK_ACCESS_2_NONE;
-        image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-        image_barrier[1].dstAccessMask = VK_ACCESS_2_NONE;
-        image_barrier[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        image_barrier[1].newLayout = user_backbuffer->common_layout;
+        for (i = 0; i < source_count; i++)
+        {
+            image_barrier[1 + i].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            image_barrier[1 + i].srcAccessMask = VK_ACCESS_2_NONE;
+            image_barrier[1 + i].dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+            image_barrier[1 + i].dstAccessMask = VK_ACCESS_2_NONE;
+            image_barrier[1 + i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            image_barrier[1 + i].newLayout = user_backbuffer->common_layout;
+        }
     }
     else
     {
@@ -2608,6 +2720,7 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
     VkCommandBufferBeginInfo cmd_begin_info;
     VkSubmitInfo2 submit_infos[2];
     VkCommandBuffer vk_cmd;
+    bool stereo_readback;
     VkQueue vk_queue;
     VkResult vr;
 
@@ -2652,6 +2765,9 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
     cmd_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CALL(vkBeginCommandBuffer(vk_cmd, &cmd_begin_info));
     dxgi_vk_swap_chain_record_render_pass(chain, vk_cmd, swapchain_index);
+    /* Stereo auto-convergence: this command buffer runs after the application's work on the
+     * queue, so it reads the frame's scene depth back (rate limited, stereo_autoconv.c). */
+    stereo_readback = vkd3d_stereo_autoconv_record(chain->queue->device, vk_cmd);
     VK_CALL(vkEndCommandBuffer(vk_cmd));
 
     assert(chain->present.acquire_semaphore_signalled[chain->present.acquire_semaphore_index]);
@@ -2702,6 +2818,11 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
     vr = VK_CALL(vkQueueSubmit2(vk_queue, ARRAY_SIZE(submit_infos), submit_infos, VK_NULL_HANDLE));
     vkd3d_queue_release(chain->queue->vkd3d_queue);
     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
+
+    /* The readback is done once the queue's submission timeline reaches this submission. */
+    if (stereo_readback)
+        vkd3d_stereo_autoconv_submitted(chain->queue->device, vr == VK_SUCCESS,
+                signal_semaphore_info[2].semaphore, signal_semaphore_info[2].value);
 
     if (vr < 0)
     {

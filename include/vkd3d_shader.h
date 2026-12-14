@@ -88,13 +88,61 @@ enum vkd3d_shader_meta_flags
     VKD3D_SHADER_META_FLAG_FORCE_GRAPHICS_BARRIER_BEFORE_DRAW = 1 << 27,
     VKD3D_SHADER_META_FLAG_FEEDBACK_LOOP = 1 << 28,
     VKD3D_SHADER_META_FLAG_ALLOW_WAVE32 = 1 << 29
+    /* Bits 30-31: the stereo dispatch class, VKD3D_SHADER_META_STEREO_DISPATCH_MASK below. */
 };
+
+/* Stereo mode: the flags word is full, so bits 30-31 of vkd3d_shader_meta::flags hold a
+ * 2-bit field, the dispatch class of a compute shader (the classes are mutually exclusive,
+ * so a field loses nothing against three bits). It decides whether
+ * d3d12_command_list_stereo_classify_dispatch() (command.c) replays a dispatch per eye.
+ * Read it with vkd3d_shader_meta_stereo_dispatch(), write it with
+ * vkd3d_shader_meta_stereo_dispatch_flags(); never OR two classes together. */
+#define VKD3D_SHADER_META_STEREO_DISPATCH_SHIFT 30
+#define VKD3D_SHADER_META_STEREO_DISPATCH_MASK (3u << VKD3D_SHADER_META_STEREO_DISPATCH_SHIFT)
+
+enum vkd3d_shader_meta_stereo_dispatch
+{
+    /* Check the UAV slot ranges of the bound descriptor tables against the heap's stereo
+     * UAV bitmap. The zero class, so it is also what a replaced shader and a blob cached
+     * before the class was recorded carry: the shader declares a texture UAV, or nothing
+     * is known about it. */
+    VKD3D_SHADER_META_STEREO_DISPATCH_DEFAULT = 0,
+    /* The shader declares no texture UAV (typed, raw and structured buffers and their
+     * counters only, or no UAV at all). Buffers are never twinned, so the dispatch runs
+     * once whatever its tables cover; this is what separates a buffer-only simulation
+     * step from post-processing when the tables are unbounded and so always intersect
+     * some stereo UAV slot. Recorded by dxil.c from the UAV kinds dxil-spirv reports,
+     * while VKD3D_SHADER_QUIRK_STEREO_DISPATCH_META is set. */
+    VKD3D_SHADER_META_STEREO_DISPATCH_NO_TEXTURE_UAV = 1,
+    /* VKD3D_SHADER_QUIRK_STEREO_MONO_DISPATCH: never replay (mono atomics / counters). */
+    VKD3D_SHADER_META_STEREO_DISPATCH_MONO = 2,
+    /* VKD3D_SHADER_QUIRK_STEREO_STEREO_DISPATCH: always replay. */
+    VKD3D_SHADER_META_STEREO_DISPATCH_STEREO = 3,
+};
+
+static inline enum vkd3d_shader_meta_stereo_dispatch vkd3d_shader_meta_stereo_dispatch(uint32_t flags)
+{
+    return (enum vkd3d_shader_meta_stereo_dispatch)
+            ((flags & VKD3D_SHADER_META_STEREO_DISPATCH_MASK) >> VKD3D_SHADER_META_STEREO_DISPATCH_SHIFT);
+}
+
+static inline uint32_t vkd3d_shader_meta_stereo_dispatch_flags(enum vkd3d_shader_meta_stereo_dispatch kind)
+{
+    return (uint32_t)kind << VKD3D_SHADER_META_STEREO_DISPATCH_SHIFT;
+}
 
 struct vkd3d_shader_meta
 {
     vkd3d_shader_hash_t hash;
     unsigned int cs_workgroup_size[3]; /* Only contains valid data if uses_subgroup_size is true. */
-    unsigned int patch_vertex_count; /* Relevant for HS. May be 0, in which case the patch vertex count is not known. */
+    union
+    {
+        unsigned int patch_vertex_count; /* Relevant for HS. May be 0, in which case the patch vertex count is not known. */
+        /* Compute, stereo (VKD3D_SHADER_QUIRK_STEREO_UAV_REGISTERS): bit r = the shader declares a
+         * single texture UAV at u<r> in space 0 (r < 31); bit 31 = it declares a texture UAV anywhere
+         * else (another space, a higher register, an array). 0 = nothing known. */
+        uint32_t stereo_uav_texture_registers;
+    };
     uint8_t cs_wave_size_min; /* If non-zero, minimum or required subgroup size. */
     uint8_t cs_wave_size_max; /* If non-zero, maximum subgroup size. */
     uint8_t cs_wave_size_preferred; /* If non-zero, preferred subgroup size. */
@@ -240,6 +288,34 @@ struct vkd3d_shader_descriptor_table_buffer
     unsigned int count;  /* number of tables */
 };
 
+/* Stereo mode (VKD3D_STEREO=1). One per-eye block is appended to the root constant words of a
+ * root signature, after the root parameters (see d3d12_root_signature::stereo_push_offset).
+ * The last pre-rasterization stage applies, in clip space:
+ *   x += (flags & APPLY ? (flags & RIGHT_EYE && !(flags & VERTICAL) ? sep_r : sep_l) : 0) * (w - conv)
+ *   y += (flags & APPLY && flags & VERTICAL ? sep_r : 0) * (w - conv)
+ * with no shift when w == 1 (orthographic output). Layout is shared with dxil-spirv's
+ * DXIL_SPV_OPTION_STEREO_SHIFT, which reads the block from the root constant words. */
+struct vkd3d_shader_stereo_push_block
+{
+    float sep_l;    /* clip-space X shift per unit of (w - conv), left eye */
+    float sep_r;    /* same, right eye */
+    float conv;     /* w at which the shift vanishes (mode 0: w-space convergence) */
+    uint32_t flags; /* VKD3D_SHADER_STEREO_PUSH_FLAG_* */
+};
+
+#define VKD3D_SHADER_STEREO_PUSH_FLAG_APPLY (1u << 0)
+#define VKD3D_SHADER_STEREO_PUSH_FLAG_RIGHT_EYE (1u << 1)
+/* sep_l is this eye's x shift and sep_r the y shift of both eyes (vertical look-around):
+ *   y += (flags & APPLY ? sep_r : 0) * (w - conv) */
+#define VKD3D_SHADER_STEREO_PUSH_FLAG_VERTICAL (1u << 2)
+#define VKD3D_SHADER_STEREO_PUSH_WORDS (sizeof(struct vkd3d_shader_stereo_push_block) / sizeof(uint32_t))
+
+struct vkd3d_shader_stereo_push_info
+{
+    unsigned int offset; /* in bytes, into the push constant / push UBO block */
+    unsigned int size;   /* sizeof(struct vkd3d_shader_stereo_push_block), 0 if the root signature has no block */
+};
+
 struct vkd3d_shader_root_parameter_mapping
 {
     unsigned int root_parameter;
@@ -299,6 +375,7 @@ struct vkd3d_shader_interface_info
     unsigned int patch_location_offset;
 
     struct vkd3d_shader_descriptor_table_buffer descriptor_tables;
+    struct vkd3d_shader_stereo_push_info stereo_push;
     const struct vkd3d_shader_resource_binding *bindings;
     unsigned int binding_count;
 
@@ -592,6 +669,49 @@ enum vkd3d_shader_target_extension
  * where denorms really matter to visual output. */
 #define VKD3D_SHADER_QUIRK_FORCE_DENORM_LEGACY_FP16_CONVERSIONS (1ull << 40)
 
+/* Stereo mode (VKD3D_STEREO=1): the last pre-rasterization stage shifts clip-space X per eye
+ * from the stereo push block (DXIL_SPV_OPTION_STEREO_SHIFT). Set on every pre-rasterization
+ * compile while stereo is on; also ORed into global_quirks so the shader cache is re-keyed. */
+#define VKD3D_SHADER_QUIRK_STEREO_SHIFT (1ull << 41)
+
+/* Stereo mode: do not replay dispatches of this compute shader per eye.
+ * Escape hatch for mono UAV atomics / counters, hash-keyed through VKD3D_SHADER_QUIRKS.
+ * Surfaces as the VKD3D_SHADER_META_STEREO_DISPATCH_MONO class. */
+#define VKD3D_SHADER_QUIRK_STEREO_MONO_DISPATCH (1ull << 42)
+
+/* Stereo mode: always replay dispatches of this compute shader per eye.
+ * Escape hatch for the rare case where the compile-time class and the descriptor-table
+ * UAV range analysis (d3d12_command_list_stereo_classify_dispatch) miss a stereo texture
+ * the shader writes, hash-keyed through VKD3D_SHADER_QUIRKS.
+ * Surfaces as the VKD3D_SHADER_META_STEREO_DISPATCH_STEREO class. */
+#define VKD3D_SHADER_QUIRK_STEREO_STEREO_DISPATCH (1ull << 43)
+
+/* Stereo mode: the compile records the dispatch class from the UAV kinds the shader
+ * declares (VKD3D_SHADER_META_STEREO_DISPATCH_NO_TEXTURE_UAV when none is a texture).
+ * ORed into global_quirks while stereo is on, like STEREO_SHIFT, which also re-keys the
+ * pipeline cache: a blob written before the class existed carries class 0 for every
+ * shader and would keep replaying buffer-only dispatches. Not settable per hash. */
+#define VKD3D_SHADER_QUIRK_STEREO_DISPATCH_META (1ull << 44)
+
+/* Stereo mode: the stereo shift also moves y when the push block's VERTICAL flag is set
+ * (VKD3D_SHADER_STEREO_PUSH_FLAG_VERTICAL). ORed into global_quirks while stereo is on, so a
+ * blob compiled before the y term existed is not reused. Not settable per hash. */
+#define VKD3D_SHADER_QUIRK_STEREO_SHIFT_Y (1ull << 45)
+
+/* Stereo mode: dxil.c records the texture UAV registers a compute shader declares
+ * (vkd3d_shader_meta.stereo_uav_texture_registers), so the dispatch replay test checks only
+ * the table slots the shader can write, not the whole declared range. ORed into
+ * global_quirks while stereo is on, which re-keys the pipeline cache. Not settable per hash. */
+#define VKD3D_SHADER_QUIRK_STEREO_UAV_REGISTERS (1ull << 46)
+
+/* Unreal Engine 4 instanced stereo (seen on 4.25): the instanced static mesh vertex shader loads
+ * the per-instance lightmap scale and bias with the raw instance id, not the halved one it uses
+ * for every other per-instance load, so instanced foliage with baked lightmaps loses its ambient
+ * light in eye 1. With this quirk the DXBC is rewritten before it is compiled
+ * (dxbc_instance_fix.c). Set in global_quirks by VKD3D_UE_INSTANCED_STEREO_FIX=1, which re-keys
+ * the pipeline cache. Independent of the stereo mode: the engine draws both eyes itself. */
+#define VKD3D_SHADER_QUIRK_UE_INSTANCED_STEREO_INDEX (1ull << 47)
+
 typedef uint64_t vkd3d_shader_quirks_t;
 
 struct vkd3d_shader_quirk_hash
@@ -643,6 +763,14 @@ struct vkd3d_shader_compile_arguments
         bool enable;
         bool last_pre_rasterization;
     } multiview;
+
+    /* Stereo mode. enable is set for every pre-rasterization stage of a graphics pipeline
+     * while stereo is on; last_pre_rasterization gates the injection (a VS feeding a GS never shifts). */
+    struct
+    {
+        bool enable;
+        bool last_pre_rasterization;
+    } stereo;
 };
 
 /* root signature 1.0 */
@@ -1215,6 +1343,20 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
 
 void vkd3d_shader_dxil_free_library_entry_points(struct vkd3d_shader_library_entry_point *entry_points, size_t count);
 void vkd3d_shader_dxil_free_library_subobjects(struct vkd3d_shader_library_subobject *subobjects, size_t count);
+
+/* A constant buffer a shader declares, with the size in bytes of its declaration. */
+struct vkd3d_shader_cbv_size
+{
+    unsigned int register_space;
+    unsigned int register_index;
+    unsigned int register_count;
+    unsigned int size;
+};
+
+/* Lists the CBVs a DXBC or DXIL shader declares (at most max_count; *count holds how many were
+ * written). Returns VKD3D_ERROR_INVALID_ARGUMENT if there were more than max_count. */
+int vkd3d_shader_scan_cbv_sizes(const struct vkd3d_shader_code *dxbc,
+        struct vkd3d_shader_cbv_size *cbvs, unsigned int max_count, unsigned int *count);
 
 int vkd3d_shader_dxil_find_global_root_signature_subobject(const void *dxbc, size_t size,
         struct vkd3d_shader_code *code);

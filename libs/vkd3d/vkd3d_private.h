@@ -857,6 +857,11 @@ struct vkd3d_unique_resource
     VkDeviceAddress va;
     VkDeviceSize size;
 
+    /* Stereo option A: set when this entry is the resource member of a struct
+     * vkd3d_memory_allocation (memory.c), so the VA map can be walked back to a
+     * CPU mapping. Sparse buffers insert their d3d12_resource.res and leave it false. */
+    bool stereo_is_allocation;
+
     /* This is used to handle views when we cannot bind it to a
      * specific ID3D12Resource, i.e. RTAS. Only allocated as needed. */
     struct vkd3d_view_map *view_map;
@@ -1096,7 +1101,11 @@ enum vkd3d_resource_flag
     VKD3D_RESOURCE_ZERO_INITIALIZED       = (1u << 8),
     VKD3D_RESOURCE_RETAINED_GPU_REFERENCE = (1u << 9),
     VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE  = (1u << 10),
-    VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11)
+    VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11),
+    /* Stereo (T1): screen-shaped RT/DS/UAV texture with an eye-1 twin image. */
+    VKD3D_RESOURCE_STEREO                 = (1u << 12),
+    /* A user-facing swap chain back buffer (swapchain.c). */
+    VKD3D_RESOURCE_SWAPCHAIN_BUFFER       = (1u << 13)
 };
 
 #define VKD3D_INVALID_TILE_INDEX (~0u)
@@ -1172,6 +1181,9 @@ struct vkd3d_format_compatibility_list
     DXGI_FORMAT typeless_format;
 };
 
+/* Stereo mode: twin image + device state. Needs struct vkd3d_memory_allocation above. */
+#include "stereo.h"
+
 /* ID3D12Resource */
 typedef ID3D12Resource2 d3d12_resource_iface;
 
@@ -1216,6 +1228,9 @@ struct d3d12_resource
 
     VkImageView vrs_view;
 
+    /* Stereo (T1): eye-1 image, VK_NULL_HANDLE unless VKD3D_RESOURCE_STEREO. */
+    struct vkd3d_stereo_twin stereo_twin;
+
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
 };
@@ -1233,6 +1248,11 @@ static inline bool d3d12_resource_is_acceleration_structure(const struct d3d12_r
 static inline bool d3d12_resource_is_texture(const struct d3d12_resource *resource)
 {
     return resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+}
+
+static inline bool d3d12_resource_is_stereo(const struct d3d12_resource *resource)
+{
+    return !!(resource->flags & VKD3D_RESOURCE_STEREO);
 }
 
 static inline VkImageLayout d3d12_resource_pick_layout(const struct d3d12_resource *resource, VkImageLayout layout)
@@ -1347,6 +1367,9 @@ struct vkd3d_view
         VkSampler vk_sampler;
         VkAccelerationStructureKHR vk_acceleration_structure;
     };
+    /* Stereo: the same view created on the resource's eye-1 twin image, NULL for mono resources.
+     * Non-owning: a sibling entry of the same vkd3d_view_map (see stereo_heap.h). */
+    struct vkd3d_view *stereo_twin;
     const struct vkd3d_format *format;
     union
     {
@@ -1686,6 +1709,18 @@ struct d3d12_descriptor_heap
 #endif
 
     struct d3d12_null_descriptor_template null_descriptor_template;
+
+    /* Stereo: byte stride from a CBV_SRV_UAV payload to its eye-1 shadow; the whole heap image
+     * (red zone, descriptors, meta descriptors, reserved range) is laid out twice and
+     * descriptor_buffer.va + stereo_half is the eye-1 heap base. 0 = no shadow half. */
+    VkDeviceSize stereo_half;
+    /* Stereo: one bit per descriptor slot (desc.NumDescriptors bits, 32 per word) that currently
+     * holds a UAV of a stereo-twinned texture, and the number of set bits. Maintained by
+     * stereo_heap.c on every CBV_SRV_UAV descriptor write and copy; the compute replay
+     * classifier queries the slot ranges its bound descriptor tables cover. NULL / 0 when the
+     * heap has no shadow half. */
+    uint32_t *stereo_uav_bitmap;
+    uint32_t stereo_uav_count;
 
     struct d3d12_device *device;
 
@@ -2066,6 +2101,12 @@ struct d3d12_root_signature
     uint32_t descriptor_table_offset;
     uint32_t descriptor_table_count;
 
+    /* Stereo mode: byte offset of the per-eye block (struct vkd3d_shader_stereo_push_block) in the
+     * push constant / push data / push UBO block, after the root parameters (and the inline redzone
+     * on the heap model); UINT32_MAX when this root signature carries none. The push constant range
+     * covers it and includes the VS / DS / GS stages. */
+    uint32_t stereo_push_offset;
+
     unsigned int static_sampler_count;
     D3D12_STATIC_SAMPLER_DESC1 *static_samplers_desc;
     VkSampler *static_samplers;
@@ -2429,6 +2470,12 @@ struct d3d12_pipeline_state
     bool root_signature_compat_hash_is_dxbc_derived;
     bool pso_is_loaded_from_cached_blob;
     bool pso_is_fully_dynamic;
+
+    /* Stereo option A (stereo_viewcb.h): per root parameter, the largest size in bytes a
+     * stage of this pipeline declares for the constant buffer behind a root CBV, 0 when no
+     * stage reads it. Only filled (stereo_cbv_sizes_known) with VKD3D_STEREO_VIEWCB=1. */
+    uint32_t stereo_root_cbv_size[64];
+    bool stereo_cbv_sizes_known;
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
@@ -3485,6 +3532,59 @@ struct d3d12_command_list
     const struct d3d12_rt_state_object_variant *rt_state_variant;
     uint32_t current_meta_flags;
 
+    /* Stereo per-eye replay, see d3d12_command_list_stereo_replay() in command.c. */
+    struct
+    {
+        /* The {sepL, sepR, conv, flags} block pushed at root_signature->stereo_push_offset
+         * right before every draw and dispatch while device->stereo.enabled. */
+        uint32_t push_words[4];
+        /* Set while a replay runs its body so the body's own hooks do not nest. */
+        bool replaying;
+        /* Option A (VKD3D_STEREO_VIEWCB=1, stereo_viewcb.h), per bind point (0 graphics,
+         * 1 compute). viewcb_mask bit i: root parameter i holds a CPU-mapped root CBV
+         * (viewcb_slots[bp][i]). At each replayed draw / dispatch the bound pipeline's declared
+         * size windows it and viewcb_active_mask marks the slots with per-eye patched copies,
+         * viewcb_shear_mask those whose profile shears clip space (the generic shift stays off).
+         * Any other bind of a parameter clears its bits. */
+        uint64_t viewcb_mask[2];
+        uint64_t viewcb_active_mask[2];
+        uint64_t viewcb_shear_mask[2];
+        struct d3d12_command_list_stereo_viewcb_slot
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS app_va;
+            const void *cpu;
+            size_t available;
+            /* Last resolved window (0: not yet), whether it was a declared size, and its verdict. */
+            uint32_t window;
+            bool exact;
+            uint32_t generation;
+            D3D12_GPU_VIRTUAL_ADDRESS eye_va[2];
+            bool patched;
+            bool shear;
+            bool probed;
+        } viewcb_slots[2][64];
+        /* Per-list cache by (VA, window, exact): one upload is often read by many draws. */
+        struct d3d12_command_list_stereo_viewcb_cache_entry
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS app_va;
+            uint32_t window;
+            bool exact;
+            uint32_t generation;
+            D3D12_GPU_VIRTUAL_ADDRESS eye_va[2];
+            bool patched;
+            bool shear;
+        } viewcb_cache[32];
+        uint32_t viewcb_cache_next;
+    } stereo;
+    /* Option A: a cached copy of the root CBV window being matched (stereo_viewcb.h), so the
+     * O(size) scan reads upload memory once; VKD3D_STEREO_VIEWCB_WINDOW_MAX bytes, allocated
+     * on first use. Outside the stereo block, which is cleared on Reset. */
+    uint8_t *stereo_viewcb_staging;
+    /* Auto-convergence evidence (stereo_autoconv.c): depth-tested draws and depth clears per
+     * stereo DSV, merged into the device's frame table at Close. Outside the stereo block too,
+     * since its entries hold resource references. */
+    struct vkd3d_stereo_depth_notes stereo_depth_notes;
+
     struct d3d12_command_allocator *allocator;
     struct d3d12_command_allocator *submit_allocator;
     struct d3d12_device *device;
@@ -3578,6 +3678,11 @@ void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *li
         struct vkd3d_pipeline_bindings *sibling_push_domain);
 void d3d12_command_list_invalidate_descriptor_heap(struct d3d12_command_list *list);
 void d3d12_command_list_update_global_descriptor_heap(struct d3d12_command_list *list);
+/* Stereo (T2): rebinds the CBV_SRV_UAV heap base at +stereo_half for eye 1 (eye != 0) and back
+ * for eye 0. Only touches the heap-binding state; no-op without a bound heap, without a shadow
+ * half, or on the legacy descriptor-set model. Meta descriptors live in the eye-0 image only,
+ * so restore eye 0 before any meta command. */
+void d3d12_command_list_stereo_set_heap_eye(struct d3d12_command_list *list, unsigned int eye);
 void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list);
 void d3d12_command_list_meta_push_data(struct d3d12_command_list *list,
         VkCommandBuffer vk_command_buffer,
@@ -5917,6 +6022,8 @@ struct d3d12_device
 
     struct vkd3d_device_swapchain_info swapchain_info;
     struct vkd3d_device_frame_markers frame_markers;
+    /* Stereo mode config + twin map (stereo.h). Inert unless stereo.enabled. */
+    struct vkd3d_stereo_device_state stereo;
 
     struct
     {

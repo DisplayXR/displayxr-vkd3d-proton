@@ -660,6 +660,51 @@ static void d3d12_root_signature_add_root_descriptor_mapping(struct d3d12_root_s
     }
 }
 
+/* Stereo mode: reserve the per-eye block {sep_l, sep_r, conv, flags} after the root
+ * parameters. The command list pushes it at stereo_push_offset right before every draw / dispatch
+ * (d3d12_command_list_stereo_push_block) and copies it into the push UBO upload on that fallback
+ * (d3d12_command_list_fetch_root_parameter_uniform_block_data). Shaders find it through
+ * vkd3d_shader_interface_info::stereo_push (dxil.c subtracts the root descriptor VAs like it does
+ * for root constants). On the descriptor heap model the inline redzone pointer + size live right
+ * after the root parameters (d3d12_root_signature_init_extra_bindings), so the block goes after them. */
+static void d3d12_root_signature_init_stereo_push_block(struct d3d12_root_signature *root_signature,
+        const struct d3d12_root_signature_info *info, struct VkPushConstantRange *push_constant_range)
+{
+    const struct d3d12_device *device = root_signature->device;
+    uint32_t offset;
+
+    offset = push_constant_range->size;
+
+    if (d3d12_device_use_descriptor_heap(device) && device->bindless_state.heap.redzone_size && info->cost <= 60)
+    {
+        /* Same rule as VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE: VkDeviceAddress + uint size. */
+        uint32_t redzone_end = align(info->cost * sizeof(uint32_t), sizeof(VkDeviceAddress)) +
+                sizeof(VkDeviceAddress) + sizeof(uint32_t);
+        if (redzone_end > offset)
+            offset = redzone_end;
+    }
+
+    offset = align(offset, sizeof(uint32_t));
+
+    /* The push UBO scratch block (union vkd3d_root_parameter_data) holds D3D12_MAX_ROOT_COST words,
+     * and the heap model only guarantees that much push data. */
+    if (offset + sizeof(struct vkd3d_shader_stereo_push_block) > D3D12_MAX_ROOT_COST * sizeof(uint32_t))
+    {
+        WARN("Root signature cost %u leaves no room for the stereo push block, stereo shift disabled for it.\n",
+                info->cost);
+        root_signature->stereo_push_offset = UINT32_MAX;
+        return;
+    }
+
+    root_signature->stereo_push_offset = offset;
+
+    /* Only the pre-rasterization stages read the block. */
+    push_constant_range->stageFlags |= VK_SHADER_STAGE_VERTEX_BIT |
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+            VK_SHADER_STAGE_GEOMETRY_BIT;
+    push_constant_range->size = offset + sizeof(struct vkd3d_shader_stereo_push_block);
+}
+
 static HRESULT d3d12_root_signature_init_push_constants(struct d3d12_root_signature *root_signature,
         const D3D12_ROOT_SIGNATURE_DESC2 *desc, const struct d3d12_root_signature_info *info,
         struct VkPushConstantRange *push_constant_range)
@@ -730,6 +775,9 @@ static HRESULT d3d12_root_signature_init_push_constants(struct d3d12_root_signat
         push_constant_range->stageFlags |= vkd3d_vk_stage_flags_from_visibility(p->ShaderVisibility);
         push_constant_range->size += sizeof(uint32_t);
     }
+
+    if (root_signature->device->stereo.enabled)
+        d3d12_root_signature_init_stereo_push_block(root_signature, info, push_constant_range);
 
     return S_OK;
 }
@@ -1638,6 +1686,7 @@ static HRESULT d3d12_root_signature_init_local(struct d3d12_root_signature *root
     root_signature->binding_count = info.binding_count;
     root_signature->parameter_count = info.parameter_count;
     root_signature->static_sampler_count = desc->NumStaticSamplers;
+    root_signature->stereo_push_offset = UINT32_MAX;
 
     hr = E_OUTOFMEMORY;
     if (!(root_signature->parameters = vkd3d_calloc(root_signature->parameter_count,
@@ -1869,6 +1918,7 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
     root_signature->binding_count = info.binding_count;
     root_signature->parameter_count = info.parameter_count;
     root_signature->static_sampler_count = desc->NumStaticSamplers;
+    root_signature->stereo_push_offset = UINT32_MAX;
 
     hr = E_OUTOFMEMORY;
     if (!(root_signature->parameters = vkd3d_calloc(root_signature->parameter_count,
@@ -3082,6 +3132,11 @@ static void d3d12_pipeline_state_init_shader_interface(struct d3d12_pipeline_sta
     shader_interface->min_ssbo_alignment = d3d12_device_get_ssbo_alignment(device);
     shader_interface->descriptor_tables.offset = root_signature->descriptor_table_offset;
     shader_interface->descriptor_tables.count = root_signature->descriptor_table_count;
+    if (root_signature->stereo_push_offset != UINT32_MAX)
+    {
+        shader_interface->stereo_push.offset = root_signature->stereo_push_offset;
+        shader_interface->stereo_push.size = sizeof(struct vkd3d_shader_stereo_push_block);
+    }
     shader_interface->bindings = root_signature->bindings;
     shader_interface->binding_count = root_signature->binding_count;
     shader_interface->push_constant_buffers = root_signature->root_constants;
@@ -3168,6 +3223,20 @@ static void d3d12_pipeline_state_init_compile_arguments(struct d3d12_pipeline_st
                 (active_pre_raster & ~(stage | (stage - 1))) == 0;
 
         /* Pass down concrete values via spec-constants later. */
+    }
+
+    /* Stereo mode: every pre-rasterization stage is compiled with the shift quirk (re-keys the cache),
+     * but only the last one before rasterization injects it, same test as multiview above.
+     * Mesh pipelines are left alone for now. */
+    if (device->stereo.enabled && (stage & (VK_SHADER_STAGE_VERTEX_BIT |
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+            VK_SHADER_STAGE_GEOMETRY_BIT)))
+    {
+        VkShaderStageFlags active_pre_raster = state->graphics.stage_flags & ~VK_SHADER_STAGE_FRAGMENT_BIT;
+        compile_arguments->stereo.enable = true;
+        compile_arguments->stereo.last_pre_rasterization =
+                (active_pre_raster & ~(stage | (stage - 1))) == 0;
     }
 }
 
@@ -6381,6 +6450,88 @@ static HRESULT d3d12_pipeline_create_private_root_signature(struct d3d12_device 
     return S_OK;
 }
 
+/* Stereo option A: the size each root CBV's constant buffer has for this pipeline's shaders,
+ * so the command list matches and patches exactly what they read (stereo_viewcb.h). The app's
+ * bytecode is scanned here rather than at compile time because SPIR-V may come from a cache. */
+static void d3d12_pipeline_state_init_stereo_cbv_sizes(struct d3d12_pipeline_state *state,
+        struct d3d12_device *device, const struct d3d12_pipeline_state_desc *desc, VkPipelineBindPoint bind_point)
+{
+    static const struct
+    {
+        size_t offset;
+        enum vkd3d_shader_visibility visibility;
+    }
+    stages[] =
+    {
+        { offsetof(struct d3d12_pipeline_state_desc, vs), VKD3D_SHADER_VISIBILITY_VERTEX },
+        { offsetof(struct d3d12_pipeline_state_desc, hs), VKD3D_SHADER_VISIBILITY_HULL },
+        { offsetof(struct d3d12_pipeline_state_desc, ds), VKD3D_SHADER_VISIBILITY_DOMAIN },
+        { offsetof(struct d3d12_pipeline_state_desc, gs), VKD3D_SHADER_VISIBILITY_GEOMETRY },
+        { offsetof(struct d3d12_pipeline_state_desc, ps), VKD3D_SHADER_VISIBILITY_PIXEL },
+        { offsetof(struct d3d12_pipeline_state_desc, as), VKD3D_SHADER_VISIBILITY_AMPLIFICATION },
+        { offsetof(struct d3d12_pipeline_state_desc, ms), VKD3D_SHADER_VISIBILITY_MESH },
+        { offsetof(struct d3d12_pipeline_state_desc, cs), VKD3D_SHADER_VISIBILITY_COMPUTE },
+    };
+    const struct d3d12_root_signature *root_signature = state->root_signature;
+    const struct vkd3d_shader_resource_binding *binding;
+    struct vkd3d_shader_cbv_size cbvs[64];
+    const D3D12_SHADER_BYTECODE *bytecode;
+    unsigned int i, j, k, count, params;
+    struct vkd3d_shader_code code;
+    static uint32_t logged;
+    bool compute;
+
+    if (!device->stereo.enabled || !device->stereo.viewcb || !root_signature)
+        return;
+
+    compute = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE;
+    params = min(root_signature->parameter_count, (unsigned int)ARRAY_SIZE(state->stereo_root_cbv_size));
+
+    for (i = 0; i < ARRAY_SIZE(stages); i++)
+    {
+        if ((stages[i].visibility == VKD3D_SHADER_VISIBILITY_COMPUTE) != compute)
+            continue;
+        bytecode = (const D3D12_SHADER_BYTECODE *)((const uint8_t *)desc + stages[i].offset);
+        if (!bytecode->pShaderBytecode || !bytecode->BytecodeLength)
+            continue;
+
+        memset(&code, 0, sizeof(code));
+        code.code = bytecode->pShaderBytecode;
+        code.size = bytecode->BytecodeLength;
+        if (vkd3d_shader_scan_cbv_sizes(&code, cbvs, ARRAY_SIZE(cbvs), &count) != VKD3D_OK)
+        {
+            /* Unknown: the command list falls back to the readable bytes. */
+            if (!logged && vkd3d_atomic_uint32_increment(&logged, vkd3d_memory_order_relaxed) == 1)
+                WARN("Stereo: option A, could not list a shader's constant buffers; its pipeline's root CBVs "
+                        "are bounded by their allocations only.\n");
+            memset(state->stereo_root_cbv_size, 0, sizeof(state->stereo_root_cbv_size));
+            return;
+        }
+
+        for (j = 0; j < params; j++)
+        {
+            if (root_signature->parameters[j].parameter_type != D3D12_ROOT_PARAMETER_TYPE_CBV ||
+                    !(binding = root_signature->parameters[j].descriptor.binding))
+                continue;
+            /* Compute ignores root parameter visibility. */
+            if (!compute && binding->shader_visibility != VKD3D_SHADER_VISIBILITY_ALL &&
+                    binding->shader_visibility != stages[i].visibility)
+                continue;
+
+            for (k = 0; k < count; k++)
+            {
+                if (cbvs[k].register_space == binding->register_space &&
+                        binding->register_index >= cbvs[k].register_index &&
+                        (cbvs[k].register_count == UINT32_MAX ||
+                        binding->register_index - cbvs[k].register_index < cbvs[k].register_count))
+                    state->stereo_root_cbv_size[j] = max(state->stereo_root_cbv_size[j], cbvs[k].size);
+            }
+        }
+    }
+
+    state->stereo_cbv_sizes_known = true;
+}
+
 HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindPoint bind_point,
         const struct d3d12_pipeline_state_desc *desc, struct d3d12_pipeline_state **state)
 {
@@ -6481,6 +6632,7 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
     object->ID3D12PipelineState_iface.lpVtbl = &d3d12_pipeline_state_vtbl;
     object->refcount = 1;
     object->internal_refcount = 1;
+    d3d12_pipeline_state_init_stereo_cbv_sizes(object, device, desc, bind_point);
 
     hr = S_OK;
 
@@ -7867,7 +8019,10 @@ static uint32_t vkd3d_bindless_state_get_bindless_flags(struct d3d12_device *dev
      * The difference in performance is profound (~15% in some cases).
      * On ACO, BDA with NonWritable can be promoted directly to scalar loads,
      * which is great. */
-    if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_RAW_VA_CBV) ||
+    /* Stereo option A binds its per-eye view buffer copies from internal scratch memory, which is not in
+     * the VA map, so the push-descriptor path NVIDIA and Qualcomm get would resolve them to a null
+     * buffer (an all-zero camera, i.e. a black frame). Root CBVs must stay raw addresses for it. */
+    if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_RAW_VA_CBV) || vkd3d_stereo_viewcb_requested() ||
             (device_info->properties2.properties.vendorID != VKD3D_VENDOR_ID_NVIDIA &&
 	     device_info->properties2.properties.vendorID != VKD3D_VENDOR_ID_QUALCOMM))
         flags |= VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV;

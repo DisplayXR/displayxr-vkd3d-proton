@@ -56,6 +56,24 @@ static bool dxil_match_shader_visibility(enum vkd3d_shader_visibility visibility
     }
 }
 
+/* Stereo mode: a UAV of an image kind can write a stereo-twinned texture; every buffer
+ * kind (and a counter, which rides on a buffer UAV) cannot. Unknown kinds count as
+ * images so the dispatch falls back to the slot-range check. */
+static bool dxil_resource_kind_is_image(dxil_spv_resource_kind kind)
+{
+    switch (kind)
+    {
+        case DXIL_SPV_RESOURCE_KIND_TYPED_BUFFER:
+        case DXIL_SPV_RESOURCE_KIND_RAW_BUFFER:
+        case DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER:
+        case DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE:
+            return false;
+
+        default:
+            return true;
+    }
+}
+
 static unsigned dxil_resource_flags_from_kind(dxil_spv_resource_kind kind, bool ssbo)
 {
     switch (kind)
@@ -145,6 +163,11 @@ struct vkd3d_dxil_remap_userdata
     vkd3d_shader_quirks_t quirks;
     unsigned int num_root_descriptors;
     bool skip_heap_lowering;
+    /* Set by dxil_uav_remap when the shader declares a UAV of an image kind
+     * (stereo dispatch class, VKD3D_SHADER_QUIRK_STEREO_DISPATCH_META). */
+    bool uav_texture_seen;
+    /* Texture UAV registers seen by dxil_uav_remap, vkd3d_shader_meta.stereo_uav_texture_registers. */
+    uint32_t uav_texture_registers;
 };
 
 struct vkd3d_dxil_remap_info
@@ -504,6 +527,19 @@ static dxil_spv_bool dxil_uav_remap(void *userdata, const dxil_spv_uav_d3d_bindi
     unsigned int resource_flags, resource_flags_ssbo;
     struct vkd3d_dxil_remap_userdata tmp_remap;
     bool use_ssbo;
+
+    /* The one write-back into the caller's userdata (never into tmp_remap below). */
+    if (dxil_resource_kind_is_image(d3d_binding->d3d_binding.kind))
+    {
+        struct vkd3d_dxil_remap_userdata *out = userdata;
+        const dxil_spv_d3d_binding *b = &d3d_binding->d3d_binding;
+
+        out->uav_texture_seen = true;
+        if (b->register_space == 0 && b->register_index < 31 && b->range_size == 1)
+            out->uav_texture_registers |= 1u << b->register_index;
+        else
+            out->uav_texture_registers |= 1u << 31;
+    }
 
     shader_interface_info = remap->shader_interface_info;
     resource_flags_ssbo = dxil_resource_flags_from_kind(d3d_binding->d3d_binding.kind, true);
@@ -1412,6 +1448,42 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
             dxil_spv_converter_set_meta_descriptor(converter, DXIL_SPV_META_DESCRIPTOR_DYNAMIC_VIEW_INSTANCING_OFFSETS,
                     DXIL_SPV_META_DESCRIPTOR_KIND_UBO_CONTAINING_CONSTANT, 0, 0);
         }
+
+        /* Stereo mode: the last pre-rasterization stage shifts clip-space X per eye from the
+         * stereo push block. The option is keyed by VKD3D_SHADER_QUIRK_STEREO_SHIFT so that
+         * the shader cache and the dump / override paths see it. */
+        if ((quirks & VKD3D_SHADER_QUIRK_STEREO_SHIFT) && compiler_args->stereo.enable &&
+                shader_interface_info->stereo_push.size)
+        {
+            struct dxil_spv_option_stereo_shift helper = {{ DXIL_SPV_OPTION_STEREO_SHIFT }};
+            unsigned int num_root_descriptors = 0;
+            unsigned int word_offset;
+
+            /* Same rule as root constants (dxil_cbv_remap): root descriptor VAs come first
+             * in the push block, two words each, and dxil-spirv counts members past them. */
+            for (i = 0; i < shader_interface_info->binding_count; i++)
+                if (vkd3d_shader_binding_is_root_descriptor(&shader_interface_info->bindings[i]))
+                    num_root_descriptors++;
+
+            word_offset = shader_interface_info->stereo_push.offset / sizeof(uint32_t);
+            if (word_offset < num_root_descriptors * 2)
+            {
+                ERR("Stereo push block offset of %u words is impossible with %u root descriptors.\n",
+                        word_offset, num_root_descriptors);
+                return VKD3D_ERROR_INVALID_ARGUMENT;
+            }
+
+            helper.enabled = DXIL_SPV_TRUE;
+            helper.last_pre_rasterization_stage = compiler_args->stereo.last_pre_rasterization ?
+                    DXIL_SPV_TRUE : DXIL_SPV_FALSE;
+            helper.push_word_offset = word_offset - num_root_descriptors * 2;
+
+            if (dxil_spv_converter_add_option(converter, &helper.base) != DXIL_SPV_SUCCESS)
+            {
+                WARN("dxil-spirv does not support STEREO_SHIFT.\n");
+                return VKD3D_ERROR_NOT_IMPLEMENTED;
+            }
+        }
     }
 
     /* For legacy reasons, COMPUTE_SHADER_DERIVATIVES_NV is default true in dxil-spirv,
@@ -1531,6 +1603,9 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     }
 
     quirks = vkd3d_shader_compile_arguments_select_quirks(compiler_args, hash, quirk_entry);
+    /* Stereo mode: every pre-rasterization stage carries the quirk while stereo is on. */
+    if (compiler_args && compiler_args->stereo.enable)
+        quirks |= VKD3D_SHADER_QUIRK_STEREO_SHIFT;
     if (quirks & VKD3D_SHADER_QUIRK_FORCE_COMPUTE_BARRIER)
         spirv->meta.flags |= VKD3D_SHADER_META_FLAG_FORCE_COMPUTE_BARRIER_AFTER_DISPATCH;
     if (quirks & VKD3D_SHADER_QUIRK_FORCE_PRE_COMPUTE_BARRIER)
@@ -1579,6 +1654,15 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     if (max_size > root_constant_words)
         root_constant_words = max_size;
 
+    /* Stereo push block sits after the root parameters (and the inline redzone, if any). */
+    if (shader_interface_info->stereo_push.size)
+    {
+        max_size = (shader_interface_info->stereo_push.offset + shader_interface_info->stereo_push.size) /
+                   sizeof(uint32_t);
+        if (max_size > root_constant_words)
+            root_constant_words = max_size;
+    }
+
     for (i = 0; i < shader_interface_info->binding_count; i++)
     {
         if (shader_interface_info->bindings[i].flags & VKD3D_SHADER_BINDING_FLAG_RAW_VA)
@@ -1602,6 +1686,8 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     remap_userdata.num_root_descriptors = num_root_descriptors;
     remap_userdata.quirks = quirks;
     remap_userdata.skip_heap_lowering = false;
+    remap_userdata.uav_texture_seen = false;
+    remap_userdata.uav_texture_registers = 0;
 
     dxil_spv_converter_set_root_constant_word_count(converter, root_constant_words);
     dxil_spv_converter_set_root_descriptor_count(converter, num_root_descriptors);
@@ -1686,6 +1772,25 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
         dxil_spv_converter_get_patch_location_offset(converter, &offset);
         spirv->meta.patch_location_offset = offset;
     }
+
+    /* Stereo dispatch class (bits 30-31 of meta.flags): the hash-keyed quirks win, MONO
+     * over STEREO as command.c always checked them; otherwise the UAV kinds dxil_uav_remap
+     * saw, which covers DXBC too (both front ends run this converter), unless the SPIR-V
+     * was replaced above and the kinds describe code that does not run. Only a compute
+     * shader is ever classified, the other stages carry the class unread. */
+    if (quirks & VKD3D_SHADER_QUIRK_STEREO_MONO_DISPATCH)
+        spirv->meta.flags |= vkd3d_shader_meta_stereo_dispatch_flags(VKD3D_SHADER_META_STEREO_DISPATCH_MONO);
+    else if (quirks & VKD3D_SHADER_QUIRK_STEREO_STEREO_DISPATCH)
+        spirv->meta.flags |= vkd3d_shader_meta_stereo_dispatch_flags(VKD3D_SHADER_META_STEREO_DISPATCH_STEREO);
+    else if ((quirks & VKD3D_SHADER_QUIRK_STEREO_DISPATCH_META) && !remap_userdata.uav_texture_seen &&
+            !(spirv->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED))
+        spirv->meta.flags |= vkd3d_shader_meta_stereo_dispatch_flags(VKD3D_SHADER_META_STEREO_DISPATCH_NO_TEXTURE_UAV);
+
+    /* The registers the replay test checks (command.c). Compute only: the field is shared
+     * with patch_vertex_count, a hull shader value. */
+    if (stage == DXIL_SPV_STAGE_COMPUTE && (quirks & VKD3D_SHADER_QUIRK_STEREO_UAV_REGISTERS) &&
+            remap_userdata.uav_texture_seen && !(spirv->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED))
+        spirv->meta.stereo_uav_texture_registers = remap_userdata.uav_texture_registers;
 
     dxil_spv_converter_get_compute_wave_size_range(converter,
             &wave_size_min, &wave_size_max, &wave_size_preferred);
@@ -2006,6 +2111,8 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
     remap_userdata.num_root_descriptors = num_root_descriptors;
     remap_userdata.quirks = quirks;
     remap_userdata.skip_heap_lowering = false;
+    remap_userdata.uav_texture_seen = false;
+    remap_userdata.uav_texture_registers = 0;
 
     dxil_spv_converter_set_root_constant_word_count(converter, root_constant_words);
     dxil_spv_converter_set_root_descriptor_count(converter, num_root_descriptors);
@@ -2285,6 +2392,87 @@ static void vkd3d_shader_dxil_copy_subobject(unsigned int identifier,
             FIXME("Unrecognized RDAT subobject type: %u.\n", dxil_subobject->kind);
             break;
     }
+}
+
+struct vkd3d_dxil_cbv_scan
+{
+    struct vkd3d_shader_cbv_size *cbvs;
+    unsigned int max_count;
+    unsigned int count;
+};
+
+static dxil_spv_bool dxil_cbv_scan_size(void *userdata, const dxil_spv_d3d_binding *d3d_binding,
+        dxil_spv_cbv_vulkan_binding *vk_binding)
+{
+    struct vkd3d_dxil_cbv_scan *scan = userdata;
+    struct vkd3d_shader_cbv_size *cbv;
+
+    memset(vk_binding, 0, sizeof(*vk_binding));
+    if (scan->count < scan->max_count)
+    {
+        cbv = &scan->cbvs[scan->count];
+        cbv->register_space = d3d_binding->register_space;
+        cbv->register_index = d3d_binding->register_index;
+        cbv->register_count = d3d_binding->range_size;
+        cbv->size = d3d_binding->cbv_size;
+    }
+    scan->count++;
+    return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool dxil_srv_scan_skip(void *userdata, const dxil_spv_d3d_binding *d3d_binding,
+        dxil_spv_srv_vulkan_binding *vk_binding)
+{
+    memset(vk_binding, 0, sizeof(*vk_binding));
+    return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool dxil_sampler_scan_skip(void *userdata, const dxil_spv_d3d_binding *d3d_binding,
+        dxil_spv_vulkan_binding *vk_binding)
+{
+    memset(vk_binding, 0, sizeof(*vk_binding));
+    return DXIL_SPV_TRUE;
+}
+
+static dxil_spv_bool dxil_uav_scan_skip(void *userdata, const dxil_spv_uav_d3d_binding *d3d_binding,
+        dxil_spv_uav_vulkan_binding *vk_binding)
+{
+    memset(vk_binding, 0, sizeof(*vk_binding));
+    return DXIL_SPV_TRUE;
+}
+
+int vkd3d_shader_scan_cbv_sizes(const struct vkd3d_shader_code *dxbc,
+        struct vkd3d_shader_cbv_size *cbvs, unsigned int max_count, unsigned int *count)
+{
+    struct vkd3d_dxil_cbv_scan scan;
+    dxil_spv_parsed_blob blob = NULL;
+    int ret = VKD3D_OK;
+
+    scan.cbvs = cbvs;
+    scan.max_count = max_count;
+    scan.count = 0;
+    *count = 0;
+
+    dxil_spv_set_thread_log_callback(vkd3d_dxil_log_callback, NULL);
+    dxil_spv_begin_thread_allocator_context();
+
+    if (dxil_spv_parse_dxil_blob(dxbc->code, dxbc->size, &blob) != DXIL_SPV_SUCCESS ||
+            dxil_spv_parsed_blob_scan_resources(blob, dxil_srv_scan_skip, dxil_sampler_scan_skip,
+                    dxil_cbv_scan_size, dxil_uav_scan_skip, &scan) != DXIL_SPV_SUCCESS)
+    {
+        ret = VKD3D_ERROR_INVALID_SHADER;
+        goto end;
+    }
+
+    if (scan.count > max_count)
+        ret = VKD3D_ERROR_INVALID_ARGUMENT;
+    *count = scan.count < max_count ? scan.count : max_count;
+
+end:
+    if (blob)
+        dxil_spv_parsed_blob_free(blob);
+    dxil_spv_end_thread_allocator_context();
+    return ret;
 }
 
 int vkd3d_shader_dxil_find_global_root_signature_subobject(const void *dxbc, size_t size,
