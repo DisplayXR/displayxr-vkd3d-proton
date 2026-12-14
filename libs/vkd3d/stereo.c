@@ -97,6 +97,18 @@ void vkd3d_stereo_bridge_layer_enable(void)
 
     if (!vkd3d_get_env_var("DXR_BRIDGE", env, sizeof(env)) || !strtoul(env, NULL, 0) || vkd3d_stereo_running_on_wine())
         return;
+
+    /* The store client's overlay layer draws its banner and its pages once across the whole back
+     * buffer before the bridge layer takes the frame: on a side-by-side frame that lands in one
+     * eye and is woven. It cannot be drawn per eye from here, so it is switched off for a game
+     * that runs through the bridge (the layer's own disable_environment switch, read by the
+     * Vulkan loader when the instance is created). DXR_BRIDGE_STEAM_OVERLAY=1 keeps it. */
+    if (!vkd3d_get_env_var("DXR_BRIDGE_STEAM_OVERLAY", env, sizeof(env)) || !strtoul(env, NULL, 0))
+    {
+        SetEnvironmentVariableA("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1");
+        INFO("Bridge: the store client's overlay layer is switched off (DXR_BRIDGE_STEAM_OVERLAY=1 keeps it).\n");
+    }
+
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             (LPCSTR)&vkd3d_stereo_bridge_layer_enable, &self) || !GetModuleFileNameA(self, dir, sizeof(dir))
             || !(slash = strrchr(dir, '\\')))
@@ -162,7 +174,18 @@ void vkd3d_stereo_device_init(struct d3d12_device *device)
     if (vkd3d_get_env_var("VKD3D_SBS_UI_SHIFT", env, sizeof(env)))
         stereo->sbs_ui_shift = (float)strtod(env, NULL);
     if (stereo->sbs_ui_split)
+    {
         INFO("Side-by-side UI split enabled, shift %f.\n", stereo->sbs_ui_shift);
+#ifdef _WIN32
+        /* The page the bridge host's whole-frame verdict is read from (vkd3d_stereo_sbs_ui_update);
+         * set here because VKD3D_STEREO is off for a game that draws its own pair. */
+        if (vkd3d_get_env_var("DXR_BRIDGE", env, sizeof(env)) && strtoul(env, NULL, 0) && !vkd3d_stereo_running_on_wine())
+        {
+            snprintf(stereo->eyes_name, sizeof(stereo->eyes_name), "displayxr-bridge-eyes.%lu", GetCurrentProcessId());
+            stereo->eyes_local = true;
+        }
+#endif
+    }
 
     /* VKD3D_CONFIG=stereo is the boolean alias; VKD3D_STEREO=0/1 wins when set. */
     enabled = VKD3D_CONFIG_FLAG_IS_SET(STEREO);
@@ -995,6 +1018,77 @@ static void vkd3d_stereo_eyes_update(struct vkd3d_stereo_device_state *stereo)
 }
 #endif
 
+/* VKD3D_SBS_UI_SPLIT: is the frame a pair at all? The bridge host measures the picture and
+ * says so in the presenter block of the eyes page (displayxr-play bridge/common/bridge_proto.h,
+ * struct dxr_bridge_eyes_page_v3: the v2 page, 88 bytes, the producer camera, 48 bytes, then
+ * struct dxr_bridge_presenter_hints with its own seqlock: seq at 136, flags at 140). */
+#define VKD3D_STEREO_PRESENTER_SEQ_OFFSET 136u
+#define VKD3D_STEREO_PRESENTER_FLAGS_OFFSET 140u
+#define VKD3D_STEREO_HINT_WHOLE_FRAME_2D 0x10u
+
+static void vkd3d_stereo_sbs_ui_update(struct vkd3d_stereo_device_state *stereo)
+{
+#ifdef _WIN32
+    const struct vkd3d_stereo_eyes_page *page;
+    uint32_t seq, flags = 0;
+    char path[VKD3D_PATH_MAX];
+    unsigned int tries;
+    const uint8_t *base;
+    bool whole;
+
+    if (!stereo->sbs_ui_split || !stereo->eyes_local)
+        return;
+
+    if (!stereo->sbs_ui_view)
+    {
+        /* The layer or the host creates the page with the session: retried about once a second. */
+        if (stereo->sbs_ui_presents++ % 60u)
+            return;
+        snprintf(path, sizeof(path), "Local\\%s", stereo->eyes_name);
+        if (!(stereo->sbs_ui_mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, path)))
+            return;
+        /* Every such mapping is at least one whole page. */
+        if (!(stereo->sbs_ui_view = MapViewOfFile(stereo->sbs_ui_mapping, FILE_MAP_READ, 0, 0, 0)))
+        {
+            CloseHandle(stereo->sbs_ui_mapping);
+            stereo->sbs_ui_mapping = NULL;
+            return;
+        }
+        INFO("Side-by-side UI split: the bridge host's whole-frame verdict is read from %s.\n", path);
+    }
+
+    page = stereo->sbs_ui_view;
+    if (page->magic != VKD3D_STEREO_EYES_MAGIC || page->version < 3)
+        return;
+
+    base = stereo->sbs_ui_view;
+    for (tries = 0; tries < 4; tries++)
+    {
+        seq = vkd3d_atomic_uint32_load_explicit((uint32_t *)(base + VKD3D_STEREO_PRESENTER_SEQ_OFFSET),
+                vkd3d_memory_order_acquire);
+        if (seq & 1u)
+            continue;
+        memcpy(&flags, base + VKD3D_STEREO_PRESENTER_FLAGS_OFFSET, sizeof(flags));
+        if (vkd3d_atomic_uint32_load_explicit((uint32_t *)(base + VKD3D_STEREO_PRESENTER_SEQ_OFFSET),
+                vkd3d_memory_order_acquire) == seq)
+            break;
+    }
+    if (tries == 4)
+        return;
+
+    whole = (flags & VKD3D_STEREO_HINT_WHOLE_FRAME_2D) != 0;
+    if (whole != stereo->sbs_ui_whole)
+    {
+        stereo->sbs_ui_whole = whole;
+        INFO("Side-by-side UI split: %s.\n", whole
+                ? "off, the host shows the frame whole (one picture across the back buffer)"
+                : "on, the frame is a pair");
+    }
+#else
+    (void)stereo;
+#endif
+}
+
 void vkd3d_stereo_stats_present(struct d3d12_device *device)
 {
     struct vkd3d_stereo_device_state *stereo = &device->stereo;
@@ -1002,6 +1096,8 @@ void vkd3d_stereo_stats_present(struct d3d12_device *device)
     char autoconv[256];
     double n;
     unsigned int i;
+
+    vkd3d_stereo_sbs_ui_update(stereo);
 
     if (stereo->enabled)
     {

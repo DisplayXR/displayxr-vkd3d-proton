@@ -154,6 +154,14 @@ struct vkd3d_stereo_device_state
     /* VKD3D_SBS_UI_SHIFT: offset between the two copies in back buffer pixels,
      * 0 = at the screen plane, positive = behind it. */
     float sbs_ui_shift;
+    /* The bridge host's verdict on the frame (the presenter block of the eyes page, flag
+     * DXR_BRIDGE_HINT_WHOLE_FRAME_2D): the game is drawing ONE picture across the whole back
+     * buffer (a main menu, a logo, a film), not a pair, and the host shows it whole. 2D content
+     * is then left as the game drew it. Refreshed once per Present; false without a host. */
+    bool sbs_ui_whole;
+    void *sbs_ui_view;
+    void *sbs_ui_mapping;
+    uint32_t sbs_ui_presents;
 
     /* VKD3D_STEREO=1 or VKD3D_CONFIG=stereo. */
     bool enabled;

@@ -9983,7 +9983,8 @@ static bool d3d12_command_list_sbs_ui_draw(struct d3d12_command_list *list,
 static void d3d12_command_list_stereo_run_draw(struct d3d12_command_list *list,
         d3d12_command_list_stereo_body_fn body, void *ctx)
 {
-    if (list->device->stereo.sbs_ui_split && d3d12_command_list_sbs_ui_draw(list, body, ctx))
+    if (list->device->stereo.sbs_ui_split && !list->device->stereo.sbs_ui_whole
+            && d3d12_command_list_sbs_ui_draw(list, body, ctx))
         return;
 
     d3d12_command_list_stereo_run_draw_once(list, body, ctx);
